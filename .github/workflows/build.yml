@@ -1,8 +1,12 @@
 name: Build installer
 
-# Builds the setup file on every source change and puts the fresh
-# dist/MonkeySetup.exe back into the repository, so the download link always
-# points at an up-to-date installer.
+# Baut bei jeder Aenderung auf main den Installer und haengt ihn als Artefakt
+# an den Lauf - so laesst sich der aktuelle Stand ausprobieren, bevor er
+# veroeffentlicht wird. Ins Repository zurueckgeschrieben wird nichts mehr:
+# frueher landete die fertige MonkeySetup.exe bei jeder Aenderung als neuer
+# Commit in dist/, rund fuenf Megabyte pro Stand, fuer immer in der Historie.
+#
+# Der Downloadlink in der README zeigt auf das neueste Release, nicht hierher.
 
 on:
   push:
@@ -12,11 +16,12 @@ on:
       - 'cloud/worker.js'
       - 'cloud/worker.test.mjs'
       - 'build.ps1'
+      - 'Directory.Build.props'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-installer
@@ -42,17 +47,10 @@ jobs:
           dotnet test src/Monkey.Tests/Monkey.Tests.csproj -c Release --nologo
           ./build.ps1
 
-      - name: Commit the updated installer
-        shell: pwsh
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f dist/MonkeySetup.exe
-          git diff --cached --quiet
-          if ($LASTEXITCODE -ne 0) {
-            git commit -m "CI: refresh installer [skip ci]"
-            git push
-            Write-Host "Installer updated in the repository."
-          } else {
-            Write-Host "Installer unchanged - nothing to commit."
-          }
+      - name: Attach the installer to this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: MonkeySetup
+          path: dist/MonkeySetup.exe
+          if-no-files-found: error
+          retention-days: 30

@@ -1,3 +1,4 @@
+using System.Reflection;
 using Monkey.Core;
 using Monkey.Service;
 using Xunit;
@@ -34,6 +35,73 @@ public sealed class GuardEngineTests
 
         // Fuenf verpasste Tage, aber der Deckel liegt bei 60 Minuten.
         Assert.Equal(3600, engine.Status().BalanceSeconds, 1);
+    }
+
+    // Ein neues Datum allein bringt keine Gutschrift - es muss auch ein Tag
+    // vergangen sein. Sonst holte man sich die von morgen, indem man die
+    // Zeitzone verstellt.
+
+    [Fact]
+    public void Tick_NewDateButNoDayPassed_WaitsWithTheAllowance()
+    {
+        // Der Kalender zeigt den naechsten Tag, aber der zuletzt gutgeschriebene
+        // hat erst vor fuenf Stunden begonnen.
+        var yesterday = DateOnly.FromDateTime(DateTime.Now).AddDays(-1);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = yesterday;
+            s.LastAccrualStart = DateTimeOffset.Now.AddHours(-5);
+            s.BalanceSeconds = 100;
+        });
+
+        engine.Tick(Tick);
+        engine.Tick(Tick);
+
+        Assert.Equal(100, engine.Status().BalanceSeconds, 1);
+        Assert.Equal(yesterday, TestEnv.PersistedOrFlushed(engine).LastAccrualDate);
+    }
+
+    [Fact]
+    public void Tick_NewDateAndADayPassed_CreditsAndStartsAtMidnightAgain()
+    {
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = today.AddDays(-1);
+            s.LastAccrualStart = DateTimeOffset.Now.AddHours(-23.5);
+            s.BalanceSeconds = 100;
+        });
+
+        engine.Tick(Tick);
+
+        Assert.Equal(100 + 30 * 60, engine.Status().BalanceSeconds, 1);
+
+        var state = TestEnv.PersistedOrFlushed(engine);
+        Assert.Equal(today, state.LastAccrualDate);
+        Assert.Equal(DateTime.Today, state.LastAccrualStart!.Value.LocalDateTime);
+    }
+
+    [Fact]
+    public void Tick_CalendarAheadOfTheClock_CreditsOnlyTheDaysThatPassed()
+    {
+        // Drei Kalendertage zurueck, aber erst gut zwei Tage vergangen: zwei
+        // Gutschriften jetzt, die dritte, wenn ihre Zeit gekommen ist.
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var start = DateTimeOffset.Now.AddHours(-49);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = today.AddDays(-3);
+            s.LastAccrualStart = start;
+            s.BalanceSeconds = 0;
+        });
+
+        engine.Tick(Tick);
+
+        Assert.Equal(2 * 30 * 60, engine.Status().BalanceSeconds, 1);
+
+        var state = TestEnv.PersistedOrFlushed(engine);
+        Assert.Equal(today.AddDays(-1), state.LastAccrualDate);
+        Assert.Equal(start.AddDays(2), state.LastAccrualStart);
     }
 
     [Fact]
@@ -111,6 +179,82 @@ public sealed class GuardEngineTests
         engine.Tick(Tick);
 
         Assert.Equal(300, engine.Status().BalanceSeconds, 3);
+    }
+
+    // Ob die Anzeige aus ist, weiss der Dienst von Windows selbst. Was das
+    // Anzeigeprogramm dazu meldet, zaehlt dann nicht mehr.
+
+    [Fact]
+    public void Tick_DisplayOffSeenByTheService_PausesWithoutAnyAgent()
+    {
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: true, consoleSession: 7,
+            s => s.BalanceSeconds = 300, TestEnv.User());
+
+        Thread.Sleep(100);
+        engine.Tick(Tick);
+
+        Assert.False(engine.Status(7).Counting);
+        Assert.Equal(300, engine.Status().BalanceSeconds, 3);
+    }
+
+    [Fact]
+    public void Tick_DisplayOn_AClaimThatItIsOffChangesNothing()
+    {
+        // Windows sagt: die Anzeige ist an. Dann haelt keine Meldung aus der
+        // Sitzung die Uhr an - egal, wer sie schickt.
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: false, consoleSession: 7,
+            s => s.BalanceSeconds = 300, TestEnv.User());
+        engine.Handle(RequestType.Heartbeat, mutate: r => { r.SessionId = 7; r.DisplayOff = true; });
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+
+        Assert.True(engine.Status(7).Counting);
+        Assert.InRange(engine.Status(7).BalanceSeconds, 290, 299.99);
+    }
+
+    [Fact]
+    public void Tick_DisplayOffAtTheConsole_DoesNotPauseARemoteSession()
+    {
+        // Der Monitor am Rechner ist dunkel, aber gearbeitet wird per
+        // Remotedesktop in Sitzung 7 - an der Konsole haengt Sitzung 1.
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: true, consoleSession: 1,
+            s => s.BalanceSeconds = 300, TestEnv.User());
+        engine.Handle(RequestType.Heartbeat, mutate: r => { r.SessionId = 7; r.DisplayOff = true; });
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+
+        Assert.True(engine.Status(7).Counting);
+        Assert.InRange(engine.Status(7).BalanceSeconds, 290, 299.99);
+    }
+
+    [Fact]
+    public void Tick_DisplayOn_ScreensaverFromTheAgent_StillPauses()
+    {
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: false, consoleSession: 7,
+            s => s.BalanceSeconds = 300, TestEnv.User());
+        engine.Handle(RequestType.Heartbeat, mutate: r => { r.SessionId = 7; r.ScreensaverRunning = true; });
+
+        Thread.Sleep(100);
+        engine.Tick(Tick);
+
+        Assert.Equal(300, engine.Status().BalanceSeconds, 3);
+    }
+
+    [Fact]
+    public void Tick_DisplayOff_ButPauseSwitchedOff_Consumes()
+    {
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: true, consoleSession: 7, s =>
+        {
+            s.BalanceSeconds = 300;
+            s.Config.PauseOnScreensaver = false;
+        }, TestEnv.User());
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+
+        Assert.InRange(engine.Status(7).BalanceSeconds, 290, 299.99);
     }
 
     [Fact]
@@ -376,6 +520,126 @@ public sealed class GuardEngineTests
         Assert.Contains("Unknown request", response.Message);
     }
 
+    // ------------------------------------------------- Ohne Passwort geht nichts
+
+    // Die Grundregel des ganzen Werkzeugs - siehe AGENTS.md: Wer vor dem PC
+    // sitzt, kann sich allein weder Zeit geben noch die Uhr anhalten. Dafuer
+    // braucht es das Master-Passwort oder den gekoppelten Freund, also einen
+    // zweiten Menschen. Diese Liste ist deshalb absichtlich kurz und enthaelt
+    // nur Anfragen, die Auskunft geben oder den Sitzungszustand melden.
+    //
+    // Schlaegt einer der Tests hier fehl, weil eine neue Anfrage ohne Passwort
+    // dazugekommen ist: nicht die Liste erweitern, sondern AGENTS.md lesen.
+    private static readonly string[] AnsweredWithoutPassword =
+    [
+        RequestType.Status,
+        RequestType.Heartbeat,
+        RequestType.History,
+    ];
+
+    private static List<string> AllRequestTypes() =>
+        typeof(RequestType)
+            .GetFields(BindingFlags.Public | BindingFlags.Static)
+            .Where(f => f.IsLiteral && f.FieldType == typeof(string))
+            .Select(f => (string)f.GetRawConstantValue()!)
+            .ToList();
+
+    [Fact]
+    public void EveryRequestBeyondReporting_IsRefusedWithoutTheMasterPassword()
+    {
+        var guarded = AllRequestTypes().Except(AnsweredWithoutPassword).ToList();
+        Assert.Contains(RequestType.AddTime, guarded);
+
+        foreach (var type in guarded)
+        {
+            var engine = TestEnv.Engine(s => s.BalanceSeconds = 300);
+
+            // Alles mitgeben, was eine Anfrage brauchen koennte - nur kein Passwort.
+            var response = engine.Handle(type, password: null, r =>
+            {
+                r.SessionId = 7;
+                r.Minutes = 30;
+                r.NewPassword = "a-new-password-long-enough";
+                r.Config = new GuardConfig { DailyGrantMinutes = 600, CapMinutes = 6000 };
+            });
+
+            Assert.False(response.Ok, $"'{type}' was answered without the master password.");
+            Assert.Equal(300, engine.Status().BalanceSeconds, 1);
+            Assert.Equal(30, engine.Status().DailyGrantMinutes);
+        }
+    }
+
+    [Fact]
+    public void RequestsWithoutPassword_NeitherAddTime_NorStopTheClock()
+    {
+        foreach (var type in AnsweredWithoutPassword)
+        {
+            var engine = TestEnv.Engine(s => s.BalanceSeconds = 300, TestEnv.User());
+
+            // Dieselben Felder wie oben: nichts davon darf ohne Passwort wirken.
+            var response = engine.Handle(type, password: null, r =>
+            {
+                r.SessionId = 7;
+                r.Minutes = 30;
+                r.Config = new GuardConfig { DailyGrantMinutes = 600, CapMinutes = 6000 };
+            });
+            Assert.True(response.Ok);
+
+            Thread.Sleep(150);
+            engine.Tick(Tick);
+
+            // Die Uhr laeuft weiter, und mehr als vorher ist es nicht geworden.
+            var status = engine.Status(7);
+            Assert.True(status.Counting, $"'{type}' stopped the clock without the master password.");
+            Assert.InRange(status.BalanceSeconds, 290, 299.99);
+            Assert.Equal(30, status.DailyGrantMinutes);
+        }
+    }
+
+    [Fact]
+    public void FreeDay_IsGone_TheRequestIsUnknown()
+    {
+        // Die freien Tage ohne Passwort (1.5.0 bis 1.8.0) wurden entfernt. Ein
+        // Agent alter Fassung, der sie noch anfragt, bekommt eine Absage - und
+        // die Uhr laeuft weiter.
+        var engine = TestEnv.Engine(s => s.BalanceSeconds = 300, TestEnv.User());
+
+        var response = engine.Handle("freeday", mutate: r => r.SessionId = 7);
+
+        Assert.False(response.Ok);
+        Assert.Contains("Unknown request", response.Message);
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+        Assert.InRange(engine.Status(7).BalanceSeconds, 290, 299.99);
+    }
+
+    [Fact]
+    public void StateWithAFreeDayTakenToday_CountsAgainAfterTheUpdate()
+    {
+        // So sieht die Zustandsdatei aus, die 1.8.0 hinterlaesst, wenn heute
+        // ein freier Tag genommen wurde. Die Felder kennt niemand mehr - sie
+        // duerfen weder das Laden verhindern noch die Uhr weiter anhalten.
+        var today = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd");
+        var json = TestEnv.NewState(s => s.BalanceSeconds = 300).ToJson();
+        json = json.Insert(json.IndexOf('{') + 1,
+            $"\n  \"FreeDayDates\": [\"{today}\"],\n  \"FreeDayDate\": \"{today}\",");
+        json = json.Replace("\"Config\": {", "\"Config\": {\n    \"WeeklyFreeDay\": true,");
+        Assert.Contains("WeeklyFreeDay", json);
+
+        TestEnv.FreshDataDir();
+        File.WriteAllText(Paths.StateFile, json);
+        var engine = TestEnv.NewEngine(TestEnv.User());
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+
+        var status = engine.Status(7);
+        Assert.True(status.PasswordConfigured);
+        Assert.True(status.Counting);
+        Assert.InRange(status.BalanceSeconds, 290, 299.99);
+    }
+
     // -------------------------------------------------------- Einstellungen
 
     [Fact]
@@ -512,209 +776,116 @@ public sealed class GuardEngineTests
         Assert.Equal(200_000, engine.Status().BalanceSeconds, 1);
     }
 
-    // ------------------------------------------------------ Freier Tag
-
-    private static DateOnly Today => DateOnly.FromDateTime(DateTime.Now);
-
     [Fact]
-    public void FreeDay_StopsTheClockWithoutPassword()
+    public void RemoteBanana_RemembersWhatItGave()
     {
-        var engine = TestEnv.Engine(s => s.BalanceSeconds = 300, TestEnv.User());
+        var engine = TestEnv.Engine(s => s.BalanceSeconds = 600);
 
-        var response = engine.Handle(RequestType.FreeDay, mutate: r => r.SessionId = 7);
-        Assert.True(response.Ok, response.Message);
+        var results = engine.ApplyRemoteCommands([new RemoteCommand("b1", "banana", 0)]);
+        Assert.Contains("expires", Assert.Single(results).Message);
 
-        Thread.Sleep(150);
-        engine.Tick(Tick);
+        var untilMidnight = (DateTime.Today.AddDays(1) - DateTime.Now).TotalSeconds;
+        var state = TestEnv.PersistedState();
+        Assert.Equal(DateOnly.FromDateTime(DateTime.Now), state.BananaDate);
+        Assert.InRange(state.BananaSeconds, untilMidnight - 600 - 5, untilMidnight - 600 + 5);
 
-        var status = engine.Status(7);
-        Assert.Equal(300, status.BalanceSeconds, 3);
-        Assert.False(status.Counting);
-        Assert.True(status.FreeDayActive);
-        Assert.False(status.FreeDayAvailable);
-        Assert.Equal([Today], status.FreeDaysTakenThisWeek);
-        Assert.Equal(GuardConfig.FreeDaysPerWeek, status.FreeDaysPerWeek);
+        var snapshot = engine.BuildTelegramSnapshot();
+        Assert.Equal(DateTime.Now.ToString("yyyy-MM-dd"), snapshot.BananaDate);
+        Assert.Equal(state.BananaSeconds, snapshot.BananaSeconds, 1);
     }
 
     [Fact]
-    public void FreeDay_IsSavedAndShowsInTheHistory()
+    public void Banana_UnusedRest_ExpiresWithTheDay()
     {
-        var engine = TestEnv.Engine(s => s.BalanceSeconds = 300, TestEnv.User());
-
-        engine.Handle(RequestType.FreeDay);
-
-        Assert.Equal([Today], TestEnv.PersistedState().FreeDayDates);
-        var history = engine.Handle(RequestType.History).History!;
-        Assert.True(history.Single(d => d.Date == Today).FreeDay);
-    }
-
-    [Fact]
-    public void FreeDay_SavesFromAnEmptyBalance()
-    {
-        // Mit leerem Konto ware die Abmeldung faellig - der freie Tag haelt sie auf.
-        var engine = TestEnv.Engine(s => s.BalanceSeconds = 0, TestEnv.User());
-        engine.Tick(Tick);
-        Assert.NotNull(engine.Status(7).SecondsUntilLogoff);
-
-        engine.Handle(RequestType.FreeDay);
-        engine.Tick(Tick);
-
-        Assert.Null(engine.Status(7).SecondsUntilLogoff);
-    }
-
-    [Fact]
-    public void FreeDay_LastOneInTheWeekIsAllowed()
-    {
-        // Alle bis auf einen freien Tag sind diese Woche schon weg - der letzte
-        // geht noch. Ein Datum spaeter in der Woche zaehlt genauso (Uhr ging
-        // einmal vor), deshalb duerfen die Tage auch nach heute liegen.
+        // Gestern kam die Banane, neun Stunden lagen auf dem Konto, davon acht
+        // geschenkt und nicht verbraucht. Heute bleibt die eine Stunde, die
+        // vorher schon da war - plus die neue Tagesgutschrift.
+        var yesterday = DateOnly.FromDateTime(DateTime.Now).AddDays(-1);
         var engine = TestEnv.Engine(s =>
         {
-            s.BalanceSeconds = 300;
-            s.FreeDayDates = OtherDaysThisWeek(GuardConfig.FreeDaysPerWeek - 1);
-        }, TestEnv.User());
-
-        Assert.True(engine.Status().FreeDayAvailable);
-
-        var response = engine.Handle(RequestType.FreeDay);
-
-        Assert.True(response.Ok, response.Message);
-        Assert.Contains("last one this week", response.Message);
-        Assert.True(engine.Status().FreeDayActive);
-        Assert.Equal(GuardConfig.FreeDaysPerWeek, engine.Status().FreeDaysTakenThisWeek.Count);
-    }
-
-    /// <summary>Andere Tage dieser Woche als heute, fruehe zuerst.</summary>
-    private static List<DateOnly> OtherDaysThisWeek(int count)
-    {
-        var monday = GuardEngine.WeekStart(Today);
-        return [.. Enumerable.Range(0, 7).Select(monday.AddDays).Where(d => d != Today).Take(count)];
-    }
-
-    [Fact]
-    public void FreeDay_NoMoreThanTheWeeklyAllowance()
-    {
-        var engine = TestEnv.Engine(s =>
-        {
-            s.BalanceSeconds = 300;
-            s.FreeDayDates = OtherDaysThisWeek(GuardConfig.FreeDaysPerWeek);
-        }, TestEnv.User());
-
-        var response = engine.Handle(RequestType.FreeDay);
-
-        Assert.False(response.Ok);
-        Assert.Contains("used up", response.Message);
-        Assert.False(engine.Status().FreeDayActive);
-        Assert.False(engine.Status().FreeDayAvailable);
-
-        Thread.Sleep(150);
-        engine.Tick(Tick);
-        Assert.True(engine.Status(7).BalanceSeconds < 300);
-    }
-
-    [Fact]
-    public void FreeDay_LastWeeksDoesNotCount()
-    {
-        var monday = GuardEngine.WeekStart(Today);
-        var engine = TestEnv.Engine(s => s.FreeDayDates = [monday.AddDays(-2), monday.AddDays(-1)]);
-
-        Assert.True(engine.Status().FreeDayAvailable);
-        Assert.Empty(engine.Status().FreeDaysTakenThisWeek);
-        Assert.True(engine.Handle(RequestType.FreeDay).Ok);
-    }
-
-    [Fact]
-    public void FreeDay_EndsWithTheDay()
-    {
-        // Gestern frei genommen (in derselben Woche oder nicht): heute laeuft
-        // die Uhr wieder.
-        var engine = TestEnv.Engine(s =>
-        {
-            s.BalanceSeconds = 300;
-            s.FreeDayDates = [Today.AddDays(-1)];
-        }, TestEnv.User());
-
-        Thread.Sleep(150);
-        engine.Tick(Tick);
-
-        Assert.False(engine.Status(7).FreeDayActive);
-        Assert.True(engine.Status(7).BalanceSeconds < 300);
-    }
-
-    [Fact]
-    public void FreeDay_TakingItTwiceTheSameDayIsHarmless()
-    {
-        var engine = TestEnv.Engine(s => s.BalanceSeconds = 300);
-
-        Assert.True(engine.Handle(RequestType.FreeDay).Ok);
-        var again = engine.Handle(RequestType.FreeDay);
-
-        Assert.True(again.Ok);
-        Assert.Contains("already is your free day", again.Message);
-    }
-
-    [Fact]
-    public void FreeDay_SwitchedOff_IsRefused()
-    {
-        var engine = TestEnv.Engine(s =>
-        {
-            s.BalanceSeconds = 300;
-            s.Config.WeeklyFreeDay = false;
+            s.LastAccrualDate = yesterday;
+            s.BalanceSeconds = 9 * 3600;
+            s.BananaDate = yesterday;
+            s.BananaSeconds = 8 * 3600;
         });
 
-        var response = engine.Handle(RequestType.FreeDay);
+        engine.Tick(Tick);
 
-        Assert.False(response.Ok);
-        Assert.False(engine.Status().FreeDayAvailable);
-        Assert.Empty(TestEnv.PersistedState().FreeDayDates);
+        Assert.Equal(3600 + 30 * 60, engine.Status().BalanceSeconds, 1);
+
+        var state = TestEnv.PersistedState();
+        Assert.Null(state.BananaDate);
+        Assert.Equal(0, state.BananaSeconds);
+
+        // Der Abzug steht in der Rueckschau beim Tag der Banane.
+        var day = Assert.Single(state.History, d => d.Date == yesterday);
+        Assert.Equal(8 * 3600, day.RemovedSeconds, 1);
+        Assert.Equal(3600, day.BalanceEndSeconds, 1);
     }
 
     [Fact]
-    public void FreeDay_SettingNeedsThePassword()
+    public void Banana_OnItsOwnDay_IsNotTakenBack()
     {
-        var engine = TestEnv.Engine();
-        var config = engine.Status().Config!;
-        config.WeeklyFreeDay = false;
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.BalanceSeconds = 9 * 3600;
+            s.BananaDate = today;
+            s.BananaSeconds = 8 * 3600;
+        });
 
-        Assert.False(engine.Handle(RequestType.SetConfig, "wrong", r => r.Config = config).Ok);
-        Assert.True(engine.Status().Config!.WeeklyFreeDay);
+        engine.Tick(Tick);
 
-        Assert.True(engine.Handle(RequestType.SetConfig, TestEnv.Password, r => r.Config = config).Ok);
-        Assert.False(engine.Status().Config!.WeeklyFreeDay);
+        Assert.Equal(9 * 3600, engine.Status().BalanceSeconds, 1);
     }
 
     [Fact]
-    public void FreeDay_From150_IsCarriedOver()
+    public void Banana_IsSpentBeforeTheOwnBalance()
     {
-        // 1.5.0 merkte sich einen einzelnen Tag in FreeDayDate.
-        var engine = TestEnv.Engine(s => s.FreeDayDate = Today, TestEnv.User());
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.BalanceSeconds = 300;
+            s.BananaDate = today;
+            s.BananaSeconds = 100;
+        }, TestEnv.User());
 
-        Assert.True(engine.Status().FreeDayActive);
+        Thread.Sleep(150);
+        engine.Tick(Tick);
         engine.Flush();
 
-        var persisted = TestEnv.PersistedState();
-        Assert.Null(persisted.FreeDayDate);
-        Assert.Equal([Today], persisted.FreeDayDates);
+        var state = TestEnv.PersistedState();
+        var used = 300 - state.BalanceSeconds;
+        Assert.InRange(used, 0.01, 10);
+        Assert.Equal(100 - used, state.BananaSeconds, 3);
     }
 
-    [Theory]
-    [InlineData("2026-11-09", "2026-11-09")] // Montag
-    [InlineData("2026-11-11", "2026-11-09")] // Mittwoch
-    [InlineData("2026-11-15", "2026-11-09")] // Sonntag
-    [InlineData("2026-11-16", "2026-11-16")] // naechster Montag
-    public void WeekStart_IsMonday(string day, string monday) =>
-        Assert.Equal(DateOnly.Parse(monday), GuardEngine.WeekStart(DateOnly.Parse(day)));
-
     [Fact]
-    public void OldStateFile_HasTheFreeDaySwitchedOn()
+    public void Banana_ExpiryNeverTakesMoreThanIsThere()
     {
-        // Zustandsdateien von vor dem Feature kennen das Feld nicht.
-        var node = System.Text.Json.Nodes.JsonNode.Parse(new GuardState().ToJson())!;
-        Assert.True(node["Config"]!.AsObject().Remove("WeeklyFreeDay"));
-        var json = node.ToJsonString();
-        Assert.DoesNotContain("WeeklyFreeDay", json);
+        // Mehr als das Guthaben kann nicht verfallen - und nimmt jemand per
+        // Passwort Zeit weg, schrumpft der offene Rest der Banane mit.
+        var yesterday = DateOnly.FromDateTime(DateTime.Now).AddDays(-1);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = DateOnly.FromDateTime(DateTime.Now);
+            s.BalanceSeconds = 600;
+            s.BananaDate = yesterday;
+            s.BananaSeconds = 5000;
+        });
 
-        Assert.True(GuardState.FromJson(json)!.Config.WeeklyFreeDay);
+        engine.Tick(Tick);
+        Assert.Equal(0, engine.Status().BalanceSeconds, 1);
+
+        var second = TestEnv.Engine(s =>
+        {
+            s.BalanceSeconds = 3600;
+            s.BananaDate = DateOnly.FromDateTime(DateTime.Now);
+            s.BananaSeconds = 3000;
+        });
+        second.Handle(RequestType.AddTime, TestEnv.Password, r => r.Minutes = -50);
+
+        Assert.Equal(600, TestEnv.PersistedState().BananaSeconds, 1);
     }
 
     [Fact]

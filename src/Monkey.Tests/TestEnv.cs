@@ -65,7 +65,27 @@ internal static class TestEnv
     {
         FreshDataDir();
         File.WriteAllText(Paths.StateFile, NewState(mutate).ToJson());
-        return new GuardEngine(() => [.. sessions]);
+        return NewEngine(sessions);
+    }
+
+    /// <summary>
+    /// Engine ueber dem Zustand, der schon im Datenordner liegt. Ueber die
+    /// Anzeige weiss sie nichts Eigenes - sonst hinge jeder Test am Monitor der
+    /// Maschine, auf der er gerade laeuft.
+    /// </summary>
+    public static GuardEngine NewEngine(params Native.SessionInfo[] sessions) =>
+        new(() => [.. sessions], () => null, () => -1);
+
+    /// <summary>
+    /// Wie <see cref="Engine"/>, aber mit dem, was Windows dem Dienst ueber die
+    /// Anzeige an der Konsole meldet, und der Sitzung, die dort gerade sitzt.
+    /// </summary>
+    public static GuardEngine EngineSeeingDisplay(bool? displayOff, int consoleSession,
+        Action<GuardState>? mutate = null, params Native.SessionInfo[] sessions)
+    {
+        FreshDataDir();
+        File.WriteAllText(Paths.StateFile, NewState(mutate).ToJson());
+        return new GuardEngine(() => [.. sessions], () => displayOff, () => consoleSession);
     }
 
     public static Native.SessionInfo User(int id = 7, bool locked = false) =>
@@ -80,6 +100,13 @@ internal static class TestEnv
         var request = new Request { Type = type, Password = password };
         mutate?.Invoke(request);
         return engine.Handle(request);
+    }
+
+    /// <summary>Erst speichern lassen, dann lesen - die Engine speichert sonst nur alle paar Sekunden.</summary>
+    public static GuardState PersistedOrFlushed(GuardEngine engine)
+    {
+        engine.Flush();
+        return PersistedState();
     }
 
     /// <summary>Zuletzt gespeicherter Zustand, so wie ihn der naechste Dienststart laese.</summary>

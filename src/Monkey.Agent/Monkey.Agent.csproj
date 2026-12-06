@@ -15,6 +15,13 @@
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <ApplicationIcon>..\..\assets\monkey.ico</ApplicationIcon>
+
+    <!--
+      Der Dienst glaubt dem Agent, dass ein Bildschirmschoner laeuft. Deshalb
+      soll sich in den Agent nicht per Umgebungsvariable fremder Code
+      einhaengen lassen (DOTNET_STARTUP_HOOKS).
+    -->
+    <StartupHookSupport>false</StartupHookSupport>
   </PropertyGroup>
 
   <!-- Symbol auch zur Laufzeit: fuer Tray- und Fenstersymbol. -->

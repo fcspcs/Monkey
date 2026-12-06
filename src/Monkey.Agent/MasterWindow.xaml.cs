@@ -238,13 +238,9 @@ public partial class MasterWindow : ChromeWindow
         // die Zahl.
         BalanceText.Text = FormatSpan(status.BalanceSeconds);
 
-        StateText.Text = status.FreeDayActive
-            ? "Free day - the clock stands still until midnight."
-            : status.Counting
-                ? $"The clock is running. {FormatSpan(status.SessionElapsedSeconds)} since sign-in."
-                : "The clock is stopped right now.";
-
-        ShowFreeDayState(status);
+        StateText.Text = status.Counting
+            ? $"The clock is running. {FormatSpan(status.SessionElapsedSeconds)} since sign-in."
+            : "The clock is stopped right now.";
 
         if (status.ClockTamperEvents > 0)
             StateText.Text += $"  ({status.ClockTamperEvents} clock jump(s) detected)";
@@ -267,7 +263,6 @@ public partial class MasterWindow : ChromeWindow
             PauseOnLock.IsChecked = config.PauseOnLock;
             PauseOnScreensaver.IsChecked = config.PauseOnScreensaver;
             AutoUpdateBox.IsChecked = config.AutoUpdate;
-            WeeklyFreeDayBox.IsChecked = config.WeeklyFreeDay;
         }
 
         VersionText.Text = status.ServiceVersion is { } version
@@ -562,7 +557,7 @@ public partial class MasterWindow : ChromeWindow
 
                 var net = day.AddedMinutes - day.RemovedMinutes;
                 rows.Add(new StatRow(
-                    day.FreeDay ? $"{LongDate(date)} · free" : LongDate(date),
+                    LongDate(date),
                     Minutes(used),
                     Math.Abs(net) < 0.5 ? "—" : (net > 0 ? "+" : "−") + Minutes(Math.Abs(net)),
                     Minutes(day.BalanceEndMinutes)));
@@ -834,61 +829,8 @@ public partial class MasterWindow : ChromeWindow
                 PauseOnLock = PauseOnLock.IsChecked == true,
                 PauseOnScreensaver = PauseOnScreensaver.IsChecked == true,
                 AutoUpdate = AutoUpdateBox.IsChecked == true,
-                WeeklyFreeDay = WeeklyFreeDayBox.IsChecked == true,
             },
         });
-    }
-
-    private void ShowFreeDayState(StatusDto status)
-    {
-        FreeDayButton.IsEnabled = status.FreeDayAvailable;
-
-        var perWeek = status.FreeDaysPerWeek;
-        var taken = status.FreeDaysTakenThisWeek;
-        var left = Math.Max(0, perWeek - taken.Count);
-        var takenText = taken.Count == 0
-            ? string.Empty
-            : " Taken this week: " + string.Join(", ", taken.Select(d =>
-                d.ToDateTime(TimeOnly.MinValue).ToString("dddd", CultureInfo.InvariantCulture))) + ".";
-
-        if (status.FreeDayActive)
-        {
-            FreeDayButton.Content = "Today is your free day";
-            FreeDayText.Text = "The clock stands still until midnight." + takenText +
-                (left > 0 ? $" {left} more left this week." : " The next ones are available from Monday.");
-        }
-        else if (status.Config?.WeeklyFreeDay == false)
-        {
-            FreeDayButton.Content = "Take today off";
-            FreeDayText.Text = "Switched off in the settings.";
-        }
-        else if (left == 0)
-        {
-            FreeDayButton.Content = "Used up this week";
-            FreeDayText.Text = takenText.TrimStart() + " The next ones are available from Monday.";
-        }
-        else
-        {
-            FreeDayButton.Content = "Take today off";
-            FreeDayText.Text =
-                $"{perWeek} times a week (Monday to Sunday) you can stop the clock until midnight - no master " +
-                $"password needed. Your balance stays as it is. It can't be undone. {left} of {perWeek} left this week." +
-                takenText;
-        }
-    }
-
-    private async void OnTakeFreeDay(object sender, RoutedEventArgs e)
-    {
-        // Kein Passwort - die Grenze zieht der Dienst: einmal pro Woche.
-        SetBusy(true);
-        var response = await App.TakeFreeDayAsync(this);
-        SetBusy(false);
-
-        // Nein geklickt: nichts geschehen, nichts zu melden.
-        if (response is null) return;
-
-        Show(response.Ok, response.Message ?? (response.Ok ? "Done." : "Rejected."));
-        await RefreshAsync();
     }
 
     /// <summary>

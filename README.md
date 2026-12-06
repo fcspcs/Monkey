@@ -45,6 +45,12 @@ lose time, you only move it.
 The second idea is **not doing this alone**. Give the master password to someone
 you trust. Then "just five more minutes" isn't an argument with yourself at 1am.
 
+That only holds if there is no side door. So there is one rule nothing in Monkey
+is allowed to break: **whoever sits at the PC can't give themselves time or stop
+the clock on their own** — it takes the master password or the friend on
+Telegram, which means it takes another person. No free days, no pause, no "just
+today".
+
 ---
 
 ## What it actually does
@@ -61,13 +67,9 @@ you trust. Then "just five more minutes" isn't an argument with yourself at 1am.
   work.
 - **Counts fairly.** The clock stops while the session is locked, the
   screensaver is on or the display has switched itself off, and sleep costs
-  you nothing.
-- **Gives you five free days a week.** Five times per week (Monday to
-  Sunday) you can take a day off the clock yourself — no master password. From that moment
-  until midnight nothing counts, and your balance stays exactly where it was.
-  It's taken from the tray icon's right-click menu or the control panel's
-  **Exceptions** page, and it can't be undone, so it can't be spread out over
-  the week in slices. The master can switch it off in the settings.
+  you nothing. The service doesn't take anyone's word for that: whether the
+  display is off it hears from Windows itself, and a screensaver it only
+  accepts from the installed display program.
 - **Shows you the pattern.** The control panel's **Statistics** page charts screen
   time per day, how the banked balance rose and fell, or which weekdays actually
   cost you — one chart at a time, over the last 7, 30 or 90 days, with the plain
@@ -94,9 +96,10 @@ password.
 > missing, Windows offers the download on first launch.
 
 Older versions are on the [releases page](https://github.com/fcspcs/Monkey/releases).
-The build straight from the current source lives in
-[`dist/MonkeySetup.exe`](dist/MonkeySetup.exe) — that one is rebuilt on every
-change and hasn't necessarily been through a release.
+A build straight from the current source is attached to every run of the
+[Build installer](https://github.com/fcspcs/Monkey/actions/workflows/build.yml)
+workflow — that one hasn't been through a release, and installed copies don't
+update themselves to it.
 
 
 ---
@@ -120,7 +123,6 @@ master password):
 | Grace before sign-out | 90 seconds |
 | Buffer after signing in with an empty balance | 120 seconds |
 | Automatic updates (signed releases only) | on |
-| Five free days per week (taken without the master password) | on |
 
 The **cap** matters more than it looks. Without it, one long holiday leaves you
 with a balance so fat the whole thing stops meaning anything.
@@ -139,7 +141,6 @@ count.
 | Show/hide overlay | `Ctrl` + `Alt` + `Shift` + `T` |
 | See the other number | Hover the overlay |
 | Change how it looks | Right-click the tray icon |
-| Take one of this week's free days | Right-click the tray icon, or **Exceptions** in the control panel |
 
 ---
 
@@ -150,10 +151,12 @@ Check the balance and top up from your phone — **even while the PC is off**:
 - **Monkey's bot** answers `/status`: balance, saved time, monkey stage.
 - **The friend's bot** can also add time, as much as it likes, and `/banana`
   sets the rest of the day free — remote control without the master password
-  ever leaving the PC.
+  ever leaving the PC. A banana is for that one day: whatever it gave that
+  isn't used by midnight expires, it doesn't pile up for the days after.
 
-It runs through a tiny relay in your **own free Cloudflare account** — this
-project hosts nothing. Open the control panel's **Telegram** tab: its assistant
+It runs through a tiny relay in a **free Cloudflare account of your own** — this
+project hosts nothing. If Monkey is meant to hold *you*, let the friend own that
+account and the two bots: whoever owns the relay decides what it tells the PC. Open the control panel's **Telegram** tab: its assistant
 walks through four separate screens. It prepares copyable BotFather commands,
 bot names and unique username suggestions; shows where Cloudflare's current
 dashboard hides the Account ID; opens a pre-filled, account-scoped API-token
@@ -211,9 +214,16 @@ code as `LocalSystem`, which is also the identity used by Monkey's service. No A
 inside Monkey can distinguish those two uses of the same identity. The locks here
 therefore prevent casual or accidental shutdown; they cannot safely promise more.
 
+The same goes for the two other keys. Monkey installs whatever this repository
+publishes as a signed release, so whoever can publish one can change the rules
+without the master password; and whoever owns the Telegram relay can speak with
+the friend's voice. [AGENTS.md](AGENTS.md) and the tests make that harder to do
+by accident or in a weak moment - they are a speed bump, not a wall.
+
 For an actual boundary, use a **standard Windows account day to day** and keep the
 credentials of a separate administrator account with the person who holds the
-Monkey master password. Keep BitLocker and Secure Boot enabled as well, otherwise
+Monkey master password. Let that person also be the one who approves releases
+(or use a fork they own) and who owns the relay. Keep BitLocker and Secure Boot enabled as well, otherwise
 offline boot media can bypass the Windows account boundary. Developers who need
 administrator access should treat Monkey as tamper-resistant, not tamper-proof.
 
@@ -228,10 +238,15 @@ cd Monkey
 .\build.ps1     # produces dist\MonkeySetup.exe
 ```
 
-Needs the .NET 8 SDK (plus Node.js for the Telegram relay tests). The installer
-in `dist/` is rebuilt automatically on every change, and pushing a tag like
-`v1.1` publishes it as a release (GitHub Actions) - both only after the same
-tests have passed.
+Needs the .NET 8 SDK (plus Node.js for the Telegram relay tests). GitHub Actions
+runs the same tests on every branch and pull request, builds the installer on
+every change to `main`, and publishes it as a release when a tag like `v1.1` is
+pushed - only after the tests have passed.
+
+Changing the code, with or without an AI assistant? Read
+[AGENTS.md](AGENTS.md) first. It names the changes this project doesn't take —
+anything that hands out time or stops the clock without a second person — and
+the tests enforce it.
 
 ---
 

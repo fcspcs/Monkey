@@ -22,7 +22,7 @@
 
 const TOKEN_RE = /^\d{5,12}:[A-Za-z0-9_-]{30,64}$/;
 const HOOK_SECRET_RE = /^[A-Za-z0-9_-]{16,128}$/;
-const WORKER_VERSION = 4;
+const WORKER_VERSION = 5;
 
 // Nach oben offen ist gewollt - der Freund ist eine Vertrauensrolle. Die eine
 // Grenze hier ist Hygiene: sie haelt die Minutenzahl sicher im 32-Bit-Bereich
@@ -388,7 +388,8 @@ async function handleFriendCommand(env, state, command, arg, chatId, reply) {
 /**
  * Der Stand zwischen zwei Meldungen ist vollstaendig vorhersagbar: laeuft die
  * Uhr, so laeuft sie weiter; pro lokalem Kalendertag kommt die Tagesgutschrift
- * dazu, bis zum Deckel. Das hier ist die JS-Fassung von Accrue/Grant und dem
+ * dazu, bis zum Deckel. Was eine Banane dazugegeben hat, verfaellt mit ihrem
+ * Tag. Das hier ist die JS-Fassung von Accrue/Grant, ExpireBanana und dem
  * Verbrauchsschritt aus der GuardEngine.
  *
  * Genau deshalb darf der PC seinen Stand sparsam melden: eine fuenf Minuten
@@ -399,6 +400,7 @@ function project(state, nowMs) {
   const cap = (state.capMinutes || 0) * 60;
   let balance = Math.max(0, state.balanceSeconds || 0);
   let earned = Math.max(0, state.earnedSeconds || 0);
+  let banana = Math.max(0, state.bananaSeconds || 0);
 
   // Sass beim letzten Bericht jemand davor, laeuft die Zeit seither ab - so wie
   // es die Engine tut, Ersparnis inbegriffen. Gedeckelt auf das Online-Fenster:
@@ -407,9 +409,16 @@ function project(state, nowMs) {
     const spent = Math.min(Math.max(0, nowMs - (state.receivedAt || nowMs)), ONLINE_WINDOW_MS) / 1000;
     balance = Math.max(0, balance - spent);
     earned = Math.max(0, earned - spent);
+    banana = Math.max(0, banana - spent);
   }
 
-  const days = daysSince(state.lastAccrualDate, state.tzOffsetMinutes || 0, nowMs);
+  // Der Tag der Banane ist vorbei: ihr unverbrauchter Rest verfaellt, bevor
+  // die Tagesgutschriften kommen - in derselben Reihenfolge wie auf dem PC.
+  const tz = state.tzOffsetMinutes || 0;
+  if (banana > 0 && daysSince(state.bananaDate, tz, nowMs) > 0)
+    balance = Math.max(0, balance - banana);
+
+  const days = daysSince(state.lastAccrualDate, tz, nowMs);
   let credited = 0;
   for (let i = 0; i < Math.min(days, 400); i++) {
     if (balance >= cap) break;
@@ -465,7 +474,7 @@ function statusText(state, role) {
 
 function helpText(role) {
   return role === 'friend'
-    ? 'Commands: /status — balance and monkey stage, /add MIN — top up, /banana — set the rest of the day free.'
+    ? 'Commands: /status — balance and monkey stage, /add MIN — top up, /banana — set the rest of the day free (what is left at midnight expires).'
     : 'Command: /status — balance, saved time and monkey stage.';
 }
 

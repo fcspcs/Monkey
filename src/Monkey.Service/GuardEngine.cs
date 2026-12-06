@@ -51,6 +51,14 @@ internal sealed class GuardEngine
     /// </summary>
     private readonly Func<List<Native.SessionInfo>> _sessions;
 
+    /// <summary>
+    /// Was Windows dem Dienst selbst ueber die Anzeige an der Konsole meldet:
+    /// aus, nicht aus - oder null, solange er es nicht weiss. Und welche
+    /// Sitzung gerade an dieser Konsole haengt.
+    /// </summary>
+    private readonly Func<bool?> _consoleDisplayOff;
+    private readonly Func<int> _consoleSession;
+
     private readonly Dictionary<int, AgentReport> _agents = new();
 
     /// <summary>Angerechnete Zeit je Sitzung, seit diese sich angemeldet hat.</summary>
@@ -109,21 +117,18 @@ internal sealed class GuardEngine
 
     private readonly record struct AgentReport(DateTimeOffset LastSeen, bool ScreensaverRunning, bool DisplayOff);
 
-    public GuardEngine(Func<List<Native.SessionInfo>>? sessions = null)
+    public GuardEngine(
+        Func<List<Native.SessionInfo>>? sessions = null,
+        Func<bool?>? consoleDisplayOff = null,
+        Func<int>? consoleSession = null)
     {
         _sessions = sessions ?? Native.EnumerateSessions;
+        _consoleDisplayOff = consoleDisplayOff ?? (() => DisplayWatch.ConsoleDisplayOff);
+        _consoleSession = consoleSession ?? Native.ActiveConsoleSession;
         _state = _store.Load();
         _clock = new TrustedClock(_state.TrustedNow == default ? null : _state.TrustedNow, _state.ClockTamperEvents);
         _lastSave = _clock.Now;
         _activeGrace = TimeSpan.FromSeconds(_state.Config.GraceSeconds);
-
-        // 1.5.0 kannte nur einen freien Tag pro Woche und merkte sich ihn einzeln.
-        if (_state.FreeDayDate is { } legacy)
-        {
-            if (!_state.FreeDayDates.Contains(legacy)) _state.FreeDayDates.Add(legacy);
-            _state.FreeDayDates.Sort();
-            _state.FreeDayDate = null;
-        }
 
         Log.Write($"Service started. Balance {Format(_state.BalanceSeconds)}, " +
                   $"per day {_state.Config.DailyGrantMinutes} min, cap {_state.Config.CapMinutes} min, " +
@@ -143,6 +148,10 @@ internal sealed class GuardEngine
             _state.TrustedNow = _clock.Now;
             _state.ClockTamperEvents = _clock.TamperEvents;
 
+            // Erst verfaellt, was von gestern geschenkt war - dann kommt die
+            // Tagesgutschrift. Andersherum laege das Guthaben noch ueber dem
+            // Deckel und die Gutschrift fiele aus.
+            ExpireBanana();
             Accrue();
 
             // Einmal pro Tick abfragen, das Ergebnis wandert durch alle Schritte.
@@ -168,6 +177,11 @@ internal sealed class GuardEngine
                 // Verbrauchte Zeit zehrt auch am Ersparten - der Affe schrumpft
                 // wieder, wenn das Gesparte aufgebraucht wird.
                 _state.EarnedSeconds -= awake.TotalSeconds;
+
+                // Die Banane geht zuerst weg: was vorher schon da war, bleibt
+                // so lange unberuehrt wie moeglich.
+                if (_state.BananaSeconds > 0)
+                    _state.BananaSeconds = Math.Max(0, _state.BananaSeconds - awake.TotalSeconds);
 
                 Today().UsedSeconds += awake.TotalSeconds;
 
@@ -199,20 +213,46 @@ internal sealed class GuardEngine
     /// </summary>
     private void Accrue()
     {
-        var today = DateOnly.FromDateTime(_clock.Now.LocalDateTime);
+        var now = _clock.Now;
+        var today = DateOnly.FromDateTime(now.LocalDateTime);
 
         if (_state.LastAccrualDate is not { } last)
         {
             _state.LastAccrualDate = today;
+            _state.LastAccrualStart = StartOfDay(today);
             Grant(today);
             Log.Write($"First top-up. Balance {Format(_state.BalanceSeconds)}.");
             return;
         }
 
-        if (last >= today) return;
+        if (last >= today)
+        {
+            _accrualWaiting = false;
+            return;
+        }
 
-        var days = 0;
-        while (last < today && days < 400)
+        // Ein neues Datum allein genuegt nicht: das zeigt der Kalender auch,
+        // wenn jemand die Zeitzone ein paar Stunden nach Osten schiebt - und
+        // dafuer braucht Windows keine Administratorrechte. Gutgeschrieben wird
+        // deshalb hoechstens ein Tag je wirklich vergangenem Tag, gemessen an
+        // der gefuehrten Uhr seit Beginn des zuletzt gutgeschriebenen Tages.
+        var start = _state.LastAccrualStart ?? StartOfDay(last);
+        var passed = (int)Math.Floor(Math.Min(MaxCatchUpDays, (now - start + DayTolerance) / TimeSpan.FromDays(1)));
+        var behind = Math.Min(today.DayNumber - last.DayNumber, MaxCatchUpDays);
+        var days = Math.Clamp(passed, 0, behind);
+
+        if (days == 0)
+        {
+            if (!_accrualWaiting)
+                Log.Write("The calendar shows a new day, but less than a day has passed since the last " +
+                          "allowance - the next one waits until it has.");
+            _accrualWaiting = true;
+            return;
+        }
+
+        _accrualWaiting = false;
+
+        for (var i = 0; i < days; i++)
         {
             last = last.AddDays(1);
 
@@ -220,12 +260,43 @@ internal sealed class GuardEngine
             // sonst saehe die Statistik nach einem langen Aus eine einzige
             // Riesengutschrift am Rueckkehrtag.
             Grant(last);
-            days++;
         }
 
-        _state.LastAccrualDate = today;
+        if (days == behind)
+        {
+            // Aufgeholt: ab hier zaehlt wieder Mitternacht der jetzigen Zeitzone.
+            _state.LastAccrualDate = today;
+            _state.LastAccrualStart = StartOfDay(today);
+        }
+        else
+        {
+            // Der Kalender ist weiter als die Uhr. Der Rest folgt, sobald die
+            // Zeit dafuer vergangen ist.
+            _state.LastAccrualDate = last;
+            _state.LastAccrualStart = start + TimeSpan.FromDays(days);
+        }
+
         Log.Write($"New day: {days} day(s) credited, balance {Format(_state.BalanceSeconds)}.");
         KickTelegram();
+    }
+
+    /// <summary>Mehr Tage als das holt eine einzelne Gutschrift nie nach.</summary>
+    private const int MaxCatchUpDays = 400;
+
+    /// <summary>
+    /// Ein Kalendertag ist nicht immer 24 Stunden lang: bei der Umstellung auf
+    /// Sommerzeit fehlt eine. So viel Spiel bekommt die Regel.
+    /// </summary>
+    private static readonly TimeSpan DayTolerance = TimeSpan.FromHours(1);
+
+    /// <summary>Damit der Hinweis im Log einmal steht und nicht alle fuenf Sekunden.</summary>
+    private bool _accrualWaiting;
+
+    /// <summary>Mitternacht zu Beginn des Tages, in der jetzigen Zeitzone.</summary>
+    private static DateTimeOffset StartOfDay(DateOnly date)
+    {
+        var midnight = date.ToDateTime(TimeOnly.MinValue);
+        return new DateTimeOffset(midnight, TimeZoneInfo.Local.GetUtcOffset(midnight));
     }
 
     private void Grant(DateOnly date)
@@ -256,6 +327,39 @@ internal sealed class GuardEngine
         // Guthabenkurve ueber ausgeschaltete Tage hinweg durchlaeuft.
         day.BalanceEndSeconds = Math.Max(0, _state.BalanceSeconds);
         day.EarnedEndSeconds = Math.Max(0, _state.EarnedSeconds);
+    }
+
+    /// <summary>
+    /// Die Banane gibt den Rest eines Tages frei, nicht mehr. Mit dem
+    /// Tageswechsel verfaellt deshalb, was von ihr noch uebrig ist - sonst wuerde
+    /// aus "heute frei" ein Polster fuer die ganze Woche. Was vor der Banane
+    /// schon auf dem Konto lag, bleibt.
+    /// </summary>
+    private void ExpireBanana()
+    {
+        if (_state.BananaDate is not { } day) return;
+        if (day >= DateOnly.FromDateTime(_clock.Now.LocalDateTime)) return;
+
+        var expired = Math.Min(Math.Max(0, _state.BananaSeconds), Math.Max(0, _state.BalanceSeconds));
+        _state.BananaDate = null;
+        _state.BananaSeconds = 0;
+        if (expired <= 0) return;
+
+        _state.BalanceSeconds -= expired;
+        ClampEarned();
+
+        // In der Rueckschau gehoert der Abzug zum Tag der Banane.
+        var entry = DayFor(day);
+        entry.RemovedSeconds += expired;
+        entry.BalanceEndSeconds = Math.Max(0, _state.BalanceSeconds);
+        entry.EarnedEndSeconds = Math.Max(0, _state.EarnedSeconds);
+
+        _store.Save(_state);
+        _lastSave = _clock.Now;
+        KickTelegram();
+
+        Log.Write($"Banana day {day:yyyy-MM-dd} is over: {Format(expired)} unused expired, " +
+                  $"balance now {Format(_state.BalanceSeconds)}.");
     }
 
     // ------------------------------------------------------------ Rueckschau
@@ -308,7 +412,6 @@ internal sealed class GuardEngine
                 RemovedMinutes = d.RemovedSeconds / 60.0,
                 BalanceEndMinutes = d.BalanceEndSeconds / 60.0,
                 EarnedEndMinutes = d.EarnedEndSeconds / 60.0,
-                FreeDay = d.FreeDay,
             })
             .ToList();
 
@@ -333,9 +436,10 @@ internal sealed class GuardEngine
     {
         var result = new List<int>();
 
-        // Am freien Tag zaehlt niemand - bis Mitternacht steht die Uhr. Damit
-        // faellt auch jede Warnung und jede Schonfrist weg.
-        if (FreeDayToday()) return result;
+        // Einmal je Durchlauf fragen. Die Konsolensitzung nur, wenn es auf sie
+        // ankommt.
+        var displayOff = _consoleDisplayOff();
+        var consoleSession = displayOff == true ? _consoleSession() : -1;
 
         foreach (var session in sessions)
         {
@@ -350,9 +454,7 @@ internal sealed class GuardEngine
             if (session.Locked && _state.Config.PauseOnLock) continue;
 
             if (_state.Config.PauseOnScreensaver
-                && _agents.TryGetValue(session.SessionId, out var report)
-                && _clock.Now - report.LastSeen < AgentTimeout
-                && (report.ScreensaverRunning || report.DisplayOff))
+                && ScreenIsIdle(session.SessionId, displayOff, consoleSession))
                 continue;
 
             result.Add(session.SessionId);
@@ -361,74 +463,26 @@ internal sealed class GuardEngine
         return result;
     }
 
-    // ------------------------------------------------------- Freier Tag
-
-    private DateOnly LocalToday() => DateOnly.FromDateTime(_clock.Now.LocalDateTime);
-
-    /// <summary>Montag der Kalenderwoche, in der der Tag liegt.</summary>
-    internal static DateOnly WeekStart(DateOnly date) =>
-        date.AddDays(-(((int)date.DayOfWeek + 6) % 7));
-
-    /// <summary>Heute ist der freie Tag. Endet von selbst mit dem Datumswechsel.</summary>
-    private bool FreeDayToday() => _state.FreeDayDates.Contains(LocalToday());
-
     /// <summary>
-    /// Die in dieser Woche genommenen freien Tage. Ein Datum aus einer spaeteren
-    /// Woche (nur denkbar, wenn die Uhr einmal vorging) zaehlt ebenfalls mit -
-    /// lieber einmal zu streng, als einen Joker doppelt herzugeben.
+    /// Schaut in dieser Sitzung gerade niemand auf den Bildschirm?
+    ///
+    /// Ob die Anzeige aus ist, weiss der Dienst von Windows selbst - das gilt
+    /// fuer die Sitzung an der Konsole, und es gilt auch ohne laufendes
+    /// Anzeigeprogramm. Wer per Remotedesktop arbeitet, sieht ein Bild, obwohl
+    /// der Monitor am Rechner dunkel ist; seine Sitzung zaehlt deshalb weiter.
+    ///
+    /// Einen Bildschirmschoner sieht nur das Anzeigeprogramm in der Sitzung.
+    /// Seine Meldung "Anzeige aus" zaehlt nur noch als Rueckfall, solange
+    /// Windows dem Dienst nichts gemeldet hat.
     /// </summary>
-    private List<DateOnly> FreeDaysTakenThisWeek()
+    private bool ScreenIsIdle(int sessionId, bool? displayOff, int consoleSession)
     {
-        var monday = WeekStart(LocalToday());
-        return _state.FreeDayDates.Where(d => d >= monday).OrderBy(d => d).ToList();
-    }
+        if (displayOff == true && sessionId == consoleSession) return true;
 
-    private bool FreeDayAvailable() =>
-        _state.Config.WeeklyFreeDay
-        && !FreeDayToday()
-        && FreeDaysTakenThisWeek().Count < GuardConfig.FreeDaysPerWeek;
+        if (!_agents.TryGetValue(sessionId, out var report) || _clock.Now - report.LastSeen >= AgentTimeout)
+            return false;
 
-    /// <summary>
-    /// Den woechentlichen freien Tag nehmen: ab jetzt bis Mitternacht steht die
-    /// Uhr. Was heute schon verbraucht ist, bleibt verbraucht - es ist eine
-    /// Pause, kein Geschenk. Rueckgaengig machen geht nicht, sonst liesse sich
-    /// der Joker stundenweise ueber die Woche verteilen.
-    /// </summary>
-    private Response HandleFreeDay(Request request)
-    {
-        var today = LocalToday();
-
-        if (FreeDayToday())
-            return Response.Success("Today already is your free day - the clock stands still until midnight.",
-                BuildStatus(request.SessionId));
-
-        if (!_state.Config.WeeklyFreeDay)
-            return Response.Fail("The weekly free day is switched off in the settings.");
-
-        var taken = FreeDaysTakenThisWeek();
-        if (taken.Count >= GuardConfig.FreeDaysPerWeek)
-            return Response.Fail(
-                $"This week's {GuardConfig.FreeDaysPerWeek} free days are used up " +
-                $"({string.Join(" and ", taken.Select(d => d.ToString("dddd", CultureInfo.InvariantCulture)))}). " +
-                "The next ones are available from Monday.");
-
-        _state.FreeDayDates.Add(today);
-        _state.FreeDayDates.Sort();
-        while (_state.FreeDayDates.Count > 32) _state.FreeDayDates.RemoveAt(0);
-        Today().FreeDay = true;
-
-        var left = GuardConfig.FreeDaysPerWeek - taken.Count - 1;
-
-        ResetGrace();
-        _previousRemainingMinutes = double.MaxValue;
-        _store.Save(_state);
-        _lastSave = _clock.Now;
-        KickTelegram();
-
-        Log.Write($"Weekly free day taken for {today:yyyy-MM-dd}. Balance stays at {Format(_state.BalanceSeconds)}.");
-        return Response.Success("Enjoy your free day! The clock stands still until midnight. " +
-            (left > 0 ? $"{left} more free day(s) left this week." : "That was the last one this week."),
-            BuildStatus(request.SessionId));
+        return report.ScreensaverRunning || (report.DisplayOff && displayOff is null);
     }
 
     private void Enforce(List<int> sessions, bool freshLogin)
@@ -580,9 +634,6 @@ internal sealed class GuardEngine
                 case RequestType.AddTime:
                     return HandleAddTime(request);
 
-                case RequestType.FreeDay:
-                    return HandleFreeDay(request);
-
                 case RequestType.SetConfig:
                     return HandleSetConfig(request);
 
@@ -639,6 +690,10 @@ internal sealed class GuardEngine
             if (request.Minutes > 0) _state.EarnedSeconds = 0;
             ClampEarned();
 
+            // Wird abgezogen, kann von der Banane nicht mehr offen sein, als
+            // ueberhaupt noch da ist.
+            _state.BananaSeconds = Math.Min(_state.BananaSeconds, Math.Max(0, _state.BalanceSeconds));
+
             ResetGrace();
             _previousRemainingMinutes = double.MaxValue;
             _store.Save(_state);
@@ -666,7 +721,6 @@ internal sealed class GuardEngine
             config.PauseOnScreensaver = incoming.PauseOnScreensaver;
             config.WarnMinutes = Math.Clamp(incoming.WarnMinutes, 1, 24 * 60);
             config.AutoUpdate = incoming.AutoUpdate;
-            config.WeeklyFreeDay = incoming.WeeklyFreeDay;
 
             // MaxManualGrantMinutes ist bewusst NICHT enthalten - es wird nur beim
             // Installieren festgelegt und laesst sich hier nicht aendern.
@@ -889,6 +943,10 @@ internal sealed class GuardEngine
                 Counting = CountingSessions(_sessions()).Count > 0,
                 LastAccrualDate = _state.LastAccrualDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 TzOffsetMinutes = (int)DateTimeOffset.Now.Offset.TotalMinutes,
+                BananaDate = _state.BananaSeconds > 0
+                    ? _state.BananaDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                    : null,
+                BananaSeconds = Math.Max(0, _state.BananaSeconds),
                 SavedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             };
         }
@@ -968,15 +1026,21 @@ internal sealed class GuardEngine
             {
                 // Der Bananen-Befehl: der Rest des Tages ist frei. Das Guthaben
                 // wird bis Mitternacht der PC-Uhr aufgefuellt - nie gekuerzt,
-                // wer schon mehr hat, behaelt es.
+                // wer schon mehr hat, behaelt es. Was davon um Mitternacht nicht
+                // verbraucht ist, verfaellt wieder (ExpireBanana).
+                ExpireBanana();
+
                 var now = _clock.Now.LocalDateTime;
                 var untilMidnight = (now.Date.AddDays(1) - now).TotalSeconds;
 
                 if (_state.BalanceSeconds >= untilMidnight)
                     return (true, $"The rest of today was already free - balance {Format(_state.BalanceSeconds)}. 🍌");
 
-                Today().AddedSeconds += untilMidnight - _state.BalanceSeconds;
+                var gift = untilMidnight - Math.Max(0, _state.BalanceSeconds);
+                Today().AddedSeconds += gift;
                 _state.BalanceSeconds = untilMidnight;
+                _state.BananaSeconds += gift;
+                _state.BananaDate = DateOnly.FromDateTime(now);
 
                 // Wie beim Nachlegen: dazugegeben ist nicht gespart.
                 _state.EarnedSeconds = 0;
@@ -985,7 +1049,8 @@ internal sealed class GuardEngine
                 _previousRemainingMinutes = double.MaxValue;
 
                 Log.Write($"Telegram: banana - rest of the day unlocked, balance now {Format(_state.BalanceSeconds)}.");
-                return (true, $"Banana! The rest of today is free - {Format(_state.BalanceSeconds)} until midnight. 🍌");
+                return (true, $"Banana! The rest of today is free - {Format(_state.BalanceSeconds)} until midnight. " +
+                              "What isn't used by then expires. 🍌");
             }
 
             // Ein noch nicht aktualisierter Worker kann diese Befehle weiterhin
@@ -1068,10 +1133,6 @@ internal sealed class GuardEngine
             DailyGrantMinutes = _state.Config.DailyGrantMinutes,
             CapMinutes = _state.Config.CapMinutes,
             ClockTamperEvents = _state.ClockTamperEvents,
-            FreeDayActive = FreeDayToday(),
-            FreeDayAvailable = FreeDayAvailable(),
-            FreeDaysTakenThisWeek = FreeDaysTakenThisWeek(),
-            FreeDaysPerWeek = GuardConfig.FreeDaysPerWeek,
             PasswordConfigured = _state.HasPassword,
             PersistenceError = _store.LastSaveError,
             Config = _state.Config.Clone(),

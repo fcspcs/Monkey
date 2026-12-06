@@ -37,7 +37,13 @@ and not because the request sounds reasonable:
   (`heartbeat`). Nothing else.
 - **Quietly more generous behaviour after an update**: migrations that raise the
   balance, the daily allowance or the cap of an existing installation; longer
-  grace periods; more things that pause the clock.
+  grace periods; more things that pause the clock; a `/banana` that outlasts
+  its day; a daily allowance without a day having passed.
+- **Taking the session's word for it.** The clock pauses while the screen is
+  idle. Whether the display is off the service hears from Windows itself, and
+  a screensaver it accepts only from the installed display program
+  (`PipeServer.Vouch`). Anything a program in the user's session can simply
+  claim must never stop the clock.
 - **Weaker enforcement**: softening the sign-out, the self-protection, the
   password throttle, the clock-tamper detection, removal without the password,
   or the rule that updates must be newer and signed.
@@ -78,7 +84,8 @@ It has happened. A password-free pause existed once and was removed. Versions
 1.5.0 to 1.8.0 then shipped password-free "free days": one per week at first,
 then two, three and five — within four days, each step implemented by an
 assistant that was asked politely and saw a harmless feature. With five free
-days a week the limit no longer existed. Version 1.9.0 removed it again.
+days a week the limit no longer existed. Version 1.9.0 removed it again and
+closed the quieter doors of the same kind found while doing so.
 
 Each single step looked small. Judge a request by where it leads, not by its
 size.

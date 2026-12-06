@@ -48,18 +48,6 @@ public sealed class GuardConfig
     /// </summary>
     public bool AutoUpdate { get; set; } = true;
 
-    /// <summary>So viele freie Tage gibt es pro Kalenderwoche.</summary>
-    public const int FreeDaysPerWeek = 5;
-
-    /// <summary>
-    /// Pro Kalenderwoche (Montag bis Sonntag) darf der Nutzer selbst bis zu
-    /// <see cref="FreeDaysPerWeek"/> freie Tage nehmen - ohne Master-Passwort. Ab dann steht die Uhr bis
-    /// Mitternacht still, das Guthaben bleibt unberuehrt. Ohne Passwort, weil
-    /// genau das den Joker ausmacht: Wer das Passwort hat, kann ohnehin Zeit
-    /// nachlegen. Die Grenze ist die Woche, nicht das Passwort.
-    /// </summary>
-    public bool WeeklyFreeDay { get; set; } = true;
-
     // Alle Felder sind Werttypen - eine flache Kopie genuegt.
     public GuardConfig Clone() => (GuardConfig)MemberwiseClone();
 }
@@ -128,9 +116,6 @@ public sealed class DayStat
 
     /// <summary>Davon erspart, also aus Tagesgutschriften statt nachgelegt.</summary>
     public double EarnedEndSeconds { get; set; }
-
-    /// <summary>An diesem Tag wurde der woechentliche freie Tag genommen.</summary>
-    public bool FreeDay { get; set; }
 }
 
 public sealed class GuardState
@@ -176,19 +161,6 @@ public sealed class GuardState
     public int EmptyGraceRuns { get; set; }
 
     public DateTimeOffset LastSaved { get; set; }
-
-    /// <summary>
-    /// Tage, an denen ein freier Tag genommen wurde, aelteste zuerst. Die
-    /// Eintraege der laufenden Kalenderwoche zaehlen gegen das Wochenkontingent;
-    /// steht heute darin, steht die Uhr still. Auf wenige Wochen begrenzt.
-    /// </summary>
-    public List<DateOnly> FreeDayDates { get; set; } = new();
-
-    /// <summary>
-    /// Nur zum Einlesen von 1.5.0, das sich genau einen Tag merkte. Die Engine
-    /// uebernimmt ihn beim Start in <see cref="FreeDayDates"/> und leert das Feld.
-    /// </summary>
-    public DateOnly? FreeDayDate { get; set; }
 
     /// <summary>
     /// Rueckschau je Kalendertag, aelteste zuerst. Auf <see cref="HistoryDays"/>

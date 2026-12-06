@@ -117,14 +117,6 @@ internal sealed class GuardEngine
         _lastSave = _clock.Now;
         _activeGrace = TimeSpan.FromSeconds(_state.Config.GraceSeconds);
 
-        // 1.5.0 kannte nur einen freien Tag pro Woche und merkte sich ihn einzeln.
-        if (_state.FreeDayDate is { } legacy)
-        {
-            if (!_state.FreeDayDates.Contains(legacy)) _state.FreeDayDates.Add(legacy);
-            _state.FreeDayDates.Sort();
-            _state.FreeDayDate = null;
-        }
-
         Log.Write($"Service started. Balance {Format(_state.BalanceSeconds)}, " +
                   $"per day {_state.Config.DailyGrantMinutes} min, cap {_state.Config.CapMinutes} min, " +
                   $"password {(_state.HasPassword ? "set" : "MISSING")}.");
@@ -308,7 +300,6 @@ internal sealed class GuardEngine
                 RemovedMinutes = d.RemovedSeconds / 60.0,
                 BalanceEndMinutes = d.BalanceEndSeconds / 60.0,
                 EarnedEndMinutes = d.EarnedEndSeconds / 60.0,
-                FreeDay = d.FreeDay,
             })
             .ToList();
 
@@ -333,10 +324,6 @@ internal sealed class GuardEngine
     {
         var result = new List<int>();
 
-        // Am freien Tag zaehlt niemand - bis Mitternacht steht die Uhr. Damit
-        // faellt auch jede Warnung und jede Schonfrist weg.
-        if (FreeDayToday()) return result;
-
         foreach (var session in sessions)
         {
             if (session.State != Native.WtsConnectState.Active) continue;
@@ -359,76 +346,6 @@ internal sealed class GuardEngine
         }
 
         return result;
-    }
-
-    // ------------------------------------------------------- Freier Tag
-
-    private DateOnly LocalToday() => DateOnly.FromDateTime(_clock.Now.LocalDateTime);
-
-    /// <summary>Montag der Kalenderwoche, in der der Tag liegt.</summary>
-    internal static DateOnly WeekStart(DateOnly date) =>
-        date.AddDays(-(((int)date.DayOfWeek + 6) % 7));
-
-    /// <summary>Heute ist der freie Tag. Endet von selbst mit dem Datumswechsel.</summary>
-    private bool FreeDayToday() => _state.FreeDayDates.Contains(LocalToday());
-
-    /// <summary>
-    /// Die in dieser Woche genommenen freien Tage. Ein Datum aus einer spaeteren
-    /// Woche (nur denkbar, wenn die Uhr einmal vorging) zaehlt ebenfalls mit -
-    /// lieber einmal zu streng, als einen Joker doppelt herzugeben.
-    /// </summary>
-    private List<DateOnly> FreeDaysTakenThisWeek()
-    {
-        var monday = WeekStart(LocalToday());
-        return _state.FreeDayDates.Where(d => d >= monday).OrderBy(d => d).ToList();
-    }
-
-    private bool FreeDayAvailable() =>
-        _state.Config.WeeklyFreeDay
-        && !FreeDayToday()
-        && FreeDaysTakenThisWeek().Count < GuardConfig.FreeDaysPerWeek;
-
-    /// <summary>
-    /// Den woechentlichen freien Tag nehmen: ab jetzt bis Mitternacht steht die
-    /// Uhr. Was heute schon verbraucht ist, bleibt verbraucht - es ist eine
-    /// Pause, kein Geschenk. Rueckgaengig machen geht nicht, sonst liesse sich
-    /// der Joker stundenweise ueber die Woche verteilen.
-    /// </summary>
-    private Response HandleFreeDay(Request request)
-    {
-        var today = LocalToday();
-
-        if (FreeDayToday())
-            return Response.Success("Today already is your free day - the clock stands still until midnight.",
-                BuildStatus(request.SessionId));
-
-        if (!_state.Config.WeeklyFreeDay)
-            return Response.Fail("The weekly free day is switched off in the settings.");
-
-        var taken = FreeDaysTakenThisWeek();
-        if (taken.Count >= GuardConfig.FreeDaysPerWeek)
-            return Response.Fail(
-                $"This week's {GuardConfig.FreeDaysPerWeek} free days are used up " +
-                $"({string.Join(" and ", taken.Select(d => d.ToString("dddd", CultureInfo.InvariantCulture)))}). " +
-                "The next ones are available from Monday.");
-
-        _state.FreeDayDates.Add(today);
-        _state.FreeDayDates.Sort();
-        while (_state.FreeDayDates.Count > 32) _state.FreeDayDates.RemoveAt(0);
-        Today().FreeDay = true;
-
-        var left = GuardConfig.FreeDaysPerWeek - taken.Count - 1;
-
-        ResetGrace();
-        _previousRemainingMinutes = double.MaxValue;
-        _store.Save(_state);
-        _lastSave = _clock.Now;
-        KickTelegram();
-
-        Log.Write($"Weekly free day taken for {today:yyyy-MM-dd}. Balance stays at {Format(_state.BalanceSeconds)}.");
-        return Response.Success("Enjoy your free day! The clock stands still until midnight. " +
-            (left > 0 ? $"{left} more free day(s) left this week." : "That was the last one this week."),
-            BuildStatus(request.SessionId));
     }
 
     private void Enforce(List<int> sessions, bool freshLogin)
@@ -580,9 +497,6 @@ internal sealed class GuardEngine
                 case RequestType.AddTime:
                     return HandleAddTime(request);
 
-                case RequestType.FreeDay:
-                    return HandleFreeDay(request);
-
                 case RequestType.SetConfig:
                     return HandleSetConfig(request);
 
@@ -666,7 +580,6 @@ internal sealed class GuardEngine
             config.PauseOnScreensaver = incoming.PauseOnScreensaver;
             config.WarnMinutes = Math.Clamp(incoming.WarnMinutes, 1, 24 * 60);
             config.AutoUpdate = incoming.AutoUpdate;
-            config.WeeklyFreeDay = incoming.WeeklyFreeDay;
 
             // MaxManualGrantMinutes ist bewusst NICHT enthalten - es wird nur beim
             // Installieren festgelegt und laesst sich hier nicht aendern.
@@ -1068,10 +981,6 @@ internal sealed class GuardEngine
             DailyGrantMinutes = _state.Config.DailyGrantMinutes,
             CapMinutes = _state.Config.CapMinutes,
             ClockTamperEvents = _state.ClockTamperEvents,
-            FreeDayActive = FreeDayToday(),
-            FreeDayAvailable = FreeDayAvailable(),
-            FreeDaysTakenThisWeek = FreeDaysTakenThisWeek(),
-            FreeDaysPerWeek = GuardConfig.FreeDaysPerWeek,
             PasswordConfigured = _state.HasPassword,
             PersistenceError = _store.LastSaveError,
             Config = _state.Config.Clone(),

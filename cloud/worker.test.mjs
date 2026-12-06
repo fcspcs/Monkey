@@ -171,13 +171,13 @@ describe('routing and authentication', () => {
     assert.match(await response.text(), /running/);
   });
 
-  test('/info requires the sync secret and names version 4', async () => {
+  test('/info requires the sync secret and names version 5', async () => {
     const env = makeEnv();
     assert.equal((await send(env, '/info', { method: 'GET', secret: 'wrong' })).status, 401);
 
     const response = await send(env, '/info', { method: 'GET' });
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { version: 4, secretBindings: true });
+    assert.deepEqual(await response.json(), { version: 5, secretBindings: true });
   });
 
   test('PC endpoints reject a wrong or missing bearer', async () => {
@@ -486,6 +486,45 @@ describe('status projection', () => {
     assert.match(lastReply(), /Balance: 4 h 00 min/);
     assert.match(lastReply(), /Includes 1 daily top-up/);
     assert.doesNotMatch(lastReply(), /Tomorrow:/);
+  });
+
+  test('what a banana gave expires with its day', async () => {
+    const env = await provisioned();
+    await paired(env, 'friend', 222);
+
+    // Mittags kam die Banane: zwoelf Stunden auf dem Konto, davon elf geschenkt.
+    await reportState(env, {
+      balanceSeconds: 12 * 3600, earnedSeconds: 0,
+      bananaDate: '2026-08-16', bananaSeconds: 11 * 3600,
+    });
+
+    await webhook(env, 'friend', update(222, '/status'));
+    assert.match(lastReply(), /Balance: 12 h 00 min/);
+
+    // Am naechsten Tag, der PC blieb aus: die eine eigene Stunde bleibt, dazu
+    // kommt die Tagesgutschrift. Ohne den Verfall stuende hier noch 12 h.
+    now += DAY;
+    await webhook(env, 'friend', update(222, '/status'));
+    assert.match(lastReply(), /Balance: 1 h 30 min/);
+    assert.match(lastReply(), /Includes 1 daily top-up/);
+  });
+
+  test('a banana that was used up takes nothing away the next day', async () => {
+    const env = await provisioned();
+    await paired(env, 'monkey', 111);
+
+    // Die Uhr lief beim letzten Bericht: bis das Online-Fenster endet, zehrt
+    // der Verbrauch zuerst an der Banane (10 von 12 min).
+    await reportState(env, {
+      balanceSeconds: 3600, earnedSeconds: 0, counting: true,
+      bananaDate: '2026-08-16', bananaSeconds: 600,
+    });
+
+    now += DAY;
+    await webhook(env, 'monkey', update(111, '/status'));
+
+    // 60 - 12 min verbraucht = 48, die Banane ist dabei aufgegangen, + 30.
+    assert.match(lastReply(), /Balance: 1 h 18 min/);
   });
 
   test('the timezone decides when a new day begins', async () => {

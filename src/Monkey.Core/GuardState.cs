@@ -163,6 +163,19 @@ public sealed class GuardState
     public DateTimeOffset LastSaved { get; set; }
 
     /// <summary>
+    /// Tag, an dem der Freund zuletzt eine Banane geschickt hat - nur solange
+    /// davon noch etwas offen ist.
+    /// </summary>
+    public DateOnly? BananaDate { get; set; }
+
+    /// <summary>
+    /// Was die Banane dazugegeben hat und noch nicht verbraucht ist. Sie gibt
+    /// den Rest EINES Tages frei: was davon um Mitternacht uebrig ist, verfaellt
+    /// und wandert nicht als Guthaben in die naechsten Tage.
+    /// </summary>
+    public double BananaSeconds { get; set; }
+
+    /// <summary>
     /// Rueckschau je Kalendertag, aelteste zuerst. Auf <see cref="HistoryDays"/>
     /// begrenzt, damit die Zustandsdatei nicht unbegrenzt waechst.
     /// </summary>

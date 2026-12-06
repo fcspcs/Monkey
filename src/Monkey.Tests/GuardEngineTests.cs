@@ -634,6 +634,118 @@ public sealed class GuardEngineTests
     }
 
     [Fact]
+    public void RemoteBanana_RemembersWhatItGave()
+    {
+        var engine = TestEnv.Engine(s => s.BalanceSeconds = 600);
+
+        var results = engine.ApplyRemoteCommands([new RemoteCommand("b1", "banana", 0)]);
+        Assert.Contains("expires", Assert.Single(results).Message);
+
+        var untilMidnight = (DateTime.Today.AddDays(1) - DateTime.Now).TotalSeconds;
+        var state = TestEnv.PersistedState();
+        Assert.Equal(DateOnly.FromDateTime(DateTime.Now), state.BananaDate);
+        Assert.InRange(state.BananaSeconds, untilMidnight - 600 - 5, untilMidnight - 600 + 5);
+
+        var snapshot = engine.BuildTelegramSnapshot();
+        Assert.Equal(DateTime.Now.ToString("yyyy-MM-dd"), snapshot.BananaDate);
+        Assert.Equal(state.BananaSeconds, snapshot.BananaSeconds, 1);
+    }
+
+    [Fact]
+    public void Banana_UnusedRest_ExpiresWithTheDay()
+    {
+        // Gestern kam die Banane, neun Stunden lagen auf dem Konto, davon acht
+        // geschenkt und nicht verbraucht. Heute bleibt die eine Stunde, die
+        // vorher schon da war - plus die neue Tagesgutschrift.
+        var yesterday = DateOnly.FromDateTime(DateTime.Now).AddDays(-1);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = yesterday;
+            s.BalanceSeconds = 9 * 3600;
+            s.BananaDate = yesterday;
+            s.BananaSeconds = 8 * 3600;
+        });
+
+        engine.Tick(Tick);
+
+        Assert.Equal(3600 + 30 * 60, engine.Status().BalanceSeconds, 1);
+
+        var state = TestEnv.PersistedState();
+        Assert.Null(state.BananaDate);
+        Assert.Equal(0, state.BananaSeconds);
+
+        // Der Abzug steht in der Rueckschau beim Tag der Banane.
+        var day = Assert.Single(state.History, d => d.Date == yesterday);
+        Assert.Equal(8 * 3600, day.RemovedSeconds, 1);
+        Assert.Equal(3600, day.BalanceEndSeconds, 1);
+    }
+
+    [Fact]
+    public void Banana_OnItsOwnDay_IsNotTakenBack()
+    {
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.BalanceSeconds = 9 * 3600;
+            s.BananaDate = today;
+            s.BananaSeconds = 8 * 3600;
+        });
+
+        engine.Tick(Tick);
+
+        Assert.Equal(9 * 3600, engine.Status().BalanceSeconds, 1);
+    }
+
+    [Fact]
+    public void Banana_IsSpentBeforeTheOwnBalance()
+    {
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.BalanceSeconds = 300;
+            s.BananaDate = today;
+            s.BananaSeconds = 100;
+        }, TestEnv.User());
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+        engine.Flush();
+
+        var state = TestEnv.PersistedState();
+        var used = 300 - state.BalanceSeconds;
+        Assert.InRange(used, 0.01, 10);
+        Assert.Equal(100 - used, state.BananaSeconds, 3);
+    }
+
+    [Fact]
+    public void Banana_ExpiryNeverTakesMoreThanIsThere()
+    {
+        // Mehr als das Guthaben kann nicht verfallen - und nimmt jemand per
+        // Passwort Zeit weg, schrumpft der offene Rest der Banane mit.
+        var yesterday = DateOnly.FromDateTime(DateTime.Now).AddDays(-1);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = DateOnly.FromDateTime(DateTime.Now);
+            s.BalanceSeconds = 600;
+            s.BananaDate = yesterday;
+            s.BananaSeconds = 5000;
+        });
+
+        engine.Tick(Tick);
+        Assert.Equal(0, engine.Status().BalanceSeconds, 1);
+
+        var second = TestEnv.Engine(s =>
+        {
+            s.BalanceSeconds = 3600;
+            s.BananaDate = DateOnly.FromDateTime(DateTime.Now);
+            s.BananaSeconds = 3000;
+        });
+        second.Handle(RequestType.AddTime, TestEnv.Password, r => r.Minutes = -50);
+
+        Assert.Equal(600, TestEnv.PersistedState().BananaSeconds, 1);
+    }
+
+    [Fact]
     public void RemotePauseAndResume_AreRefusedWithAnExplanation()
     {
         // Ein noch nicht aktualisierter Worker kann sie weiterhin zustellen.

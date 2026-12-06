@@ -135,6 +135,10 @@ internal sealed class GuardEngine
             _state.TrustedNow = _clock.Now;
             _state.ClockTamperEvents = _clock.TamperEvents;
 
+            // Erst verfaellt, was von gestern geschenkt war - dann kommt die
+            // Tagesgutschrift. Andersherum laege das Guthaben noch ueber dem
+            // Deckel und die Gutschrift fiele aus.
+            ExpireBanana();
             Accrue();
 
             // Einmal pro Tick abfragen, das Ergebnis wandert durch alle Schritte.
@@ -160,6 +164,11 @@ internal sealed class GuardEngine
                 // Verbrauchte Zeit zehrt auch am Ersparten - der Affe schrumpft
                 // wieder, wenn das Gesparte aufgebraucht wird.
                 _state.EarnedSeconds -= awake.TotalSeconds;
+
+                // Die Banane geht zuerst weg: was vorher schon da war, bleibt
+                // so lange unberuehrt wie moeglich.
+                if (_state.BananaSeconds > 0)
+                    _state.BananaSeconds = Math.Max(0, _state.BananaSeconds - awake.TotalSeconds);
 
                 Today().UsedSeconds += awake.TotalSeconds;
 
@@ -248,6 +257,39 @@ internal sealed class GuardEngine
         // Guthabenkurve ueber ausgeschaltete Tage hinweg durchlaeuft.
         day.BalanceEndSeconds = Math.Max(0, _state.BalanceSeconds);
         day.EarnedEndSeconds = Math.Max(0, _state.EarnedSeconds);
+    }
+
+    /// <summary>
+    /// Die Banane gibt den Rest eines Tages frei, nicht mehr. Mit dem
+    /// Tageswechsel verfaellt deshalb, was von ihr noch uebrig ist - sonst wuerde
+    /// aus "heute frei" ein Polster fuer die ganze Woche. Was vor der Banane
+    /// schon auf dem Konto lag, bleibt.
+    /// </summary>
+    private void ExpireBanana()
+    {
+        if (_state.BananaDate is not { } day) return;
+        if (day >= DateOnly.FromDateTime(_clock.Now.LocalDateTime)) return;
+
+        var expired = Math.Min(Math.Max(0, _state.BananaSeconds), Math.Max(0, _state.BalanceSeconds));
+        _state.BananaDate = null;
+        _state.BananaSeconds = 0;
+        if (expired <= 0) return;
+
+        _state.BalanceSeconds -= expired;
+        ClampEarned();
+
+        // In der Rueckschau gehoert der Abzug zum Tag der Banane.
+        var entry = DayFor(day);
+        entry.RemovedSeconds += expired;
+        entry.BalanceEndSeconds = Math.Max(0, _state.BalanceSeconds);
+        entry.EarnedEndSeconds = Math.Max(0, _state.EarnedSeconds);
+
+        _store.Save(_state);
+        _lastSave = _clock.Now;
+        KickTelegram();
+
+        Log.Write($"Banana day {day:yyyy-MM-dd} is over: {Format(expired)} unused expired, " +
+                  $"balance now {Format(_state.BalanceSeconds)}.");
     }
 
     // ------------------------------------------------------------ Rueckschau
@@ -553,6 +595,10 @@ internal sealed class GuardEngine
             if (request.Minutes > 0) _state.EarnedSeconds = 0;
             ClampEarned();
 
+            // Wird abgezogen, kann von der Banane nicht mehr offen sein, als
+            // ueberhaupt noch da ist.
+            _state.BananaSeconds = Math.Min(_state.BananaSeconds, Math.Max(0, _state.BalanceSeconds));
+
             ResetGrace();
             _previousRemainingMinutes = double.MaxValue;
             _store.Save(_state);
@@ -802,6 +848,10 @@ internal sealed class GuardEngine
                 Counting = CountingSessions(_sessions()).Count > 0,
                 LastAccrualDate = _state.LastAccrualDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 TzOffsetMinutes = (int)DateTimeOffset.Now.Offset.TotalMinutes,
+                BananaDate = _state.BananaSeconds > 0
+                    ? _state.BananaDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                    : null,
+                BananaSeconds = Math.Max(0, _state.BananaSeconds),
                 SavedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             };
         }
@@ -881,15 +931,21 @@ internal sealed class GuardEngine
             {
                 // Der Bananen-Befehl: der Rest des Tages ist frei. Das Guthaben
                 // wird bis Mitternacht der PC-Uhr aufgefuellt - nie gekuerzt,
-                // wer schon mehr hat, behaelt es.
+                // wer schon mehr hat, behaelt es. Was davon um Mitternacht nicht
+                // verbraucht ist, verfaellt wieder (ExpireBanana).
+                ExpireBanana();
+
                 var now = _clock.Now.LocalDateTime;
                 var untilMidnight = (now.Date.AddDays(1) - now).TotalSeconds;
 
                 if (_state.BalanceSeconds >= untilMidnight)
                     return (true, $"The rest of today was already free - balance {Format(_state.BalanceSeconds)}. 🍌");
 
-                Today().AddedSeconds += untilMidnight - _state.BalanceSeconds;
+                var gift = untilMidnight - Math.Max(0, _state.BalanceSeconds);
+                Today().AddedSeconds += gift;
                 _state.BalanceSeconds = untilMidnight;
+                _state.BananaSeconds += gift;
+                _state.BananaDate = DateOnly.FromDateTime(now);
 
                 // Wie beim Nachlegen: dazugegeben ist nicht gespart.
                 _state.EarnedSeconds = 0;
@@ -898,7 +954,8 @@ internal sealed class GuardEngine
                 _previousRemainingMinutes = double.MaxValue;
 
                 Log.Write($"Telegram: banana - rest of the day unlocked, balance now {Format(_state.BalanceSeconds)}.");
-                return (true, $"Banana! The rest of today is free - {Format(_state.BalanceSeconds)} until midnight. 🍌");
+                return (true, $"Banana! The rest of today is free - {Format(_state.BalanceSeconds)} until midnight. " +
+                              "What isn't used by then expires. 🍌");
             }
 
             // Ein noch nicht aktualisierter Worker kann diese Befehle weiterhin

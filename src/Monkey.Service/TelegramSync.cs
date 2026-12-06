@@ -26,6 +26,14 @@ public sealed class TelegramSnapshot
     public bool Counting { get; init; }
     public string? LastAccrualDate { get; init; }
     public int TzOffsetMinutes { get; init; }
+
+    /// <summary>
+    /// Tag und noch offener Rest einer Banane. Der Worker zieht ihn ab, sobald
+    /// dieser Tag vorbei ist - sonst zeigte /status bei ausgeschaltetem PC am
+    /// naechsten Morgen noch das geschenkte Guthaben von gestern.
+    /// </summary>
+    public string? BananaDate { get; init; }
+    public double BananaSeconds { get; init; }
     public long SavedAtUtcMs { get; init; }
 }
 
@@ -70,7 +78,19 @@ internal sealed class TelegramSync(
     private static readonly Regex WebhookSecretPattern = new(@"^[A-Za-z0-9_\-]{16,128}$", RegexOptions.Compiled);
     private static readonly Regex AccountIdPattern = new(@"^[a-fA-F0-9]{32}$", RegexOptions.Compiled);
     private const string WorkerCompatibilityDate = "2024-11-01";
-    private const int CurrentWorkerVersion = 4;
+    private const int CurrentWorkerVersion = 5;
+
+    /// <summary>
+    /// Ab dieser Fassung liegen Bot- und Webhook-Tokens als Secret-Bindings bei
+    /// Cloudflare. Nur was aelter ist, braucht die Tokens noch einmal vom PC.
+    /// </summary>
+    private const int SecretBindingsSinceWorkerVersion = 2;
+
+    /// <summary>
+    /// Ab dieser Fassung rechnet der Worker den Ablauf zwischen zwei Meldungen
+    /// selbst mit - ihm genuegt der Stand im Fuenf-Minuten-Herzschlag.
+    /// </summary>
+    private const int SparseStateSinceWorkerVersion = 4;
 
     /// <summary>
     /// Quittungen, die den Worker noch nicht erreicht haben. Bleiben liegen, bis
@@ -173,8 +193,10 @@ internal sealed class TelegramSync(
         // schon nach 90 Sekunden Stille den PC fuer aus. Ihm gegenueber bleibt es
         // beim alten Verhalten, bis die Selbstaktualisierung durch ist - sonst
         // behauptete /status stundenlang, der PC sei aus. Unbekannte Fassung zaehlt
-        // als alt.
-        var sparse = settings.WorkerVersion >= CurrentWorkerVersion;
+        // als alt. Massstab ist die Fassung, die das Mitrechnen gelernt hat, nicht
+        // die neueste: sonst schriebe jede neue Worker-Fassung bis zu ihrem
+        // Einspielen alle 30 Sekunden in KV und sprengte dessen Tageskontingent.
+        var sparse = settings.WorkerVersion >= SparseStateSinceWorkerVersion;
 
         try
         {
@@ -269,7 +291,8 @@ internal sealed class TelegramSync(
         snapshot.CapMinutes.ToString(CultureInfo.InvariantCulture),
         snapshot.Counting ? "1" : "0",
         snapshot.LastAccrualDate ?? "-",
-        snapshot.TzOffsetMinutes.ToString(CultureInfo.InvariantCulture));
+        snapshot.TzOffsetMinutes.ToString(CultureInfo.InvariantCulture),
+        snapshot.BananaDate ?? "-");
 
     // ------------------------------------------------- Anfragen aus dem Agent
 
@@ -407,7 +430,7 @@ internal sealed class TelegramSync(
 
         var url = rawUrl!;
         var workerVersion = await GetWorkerVersionAsync(url, secret);
-        if (workerVersion < CurrentWorkerVersion)
+        if (workerVersion < SecretBindingsSinceWorkerVersion)
         {
             var tokens = ValidateBotTokens(request);
             if (!tokens.Ok)

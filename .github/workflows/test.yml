@@ -1,0 +1,44 @@
+name: Tests
+
+# Laesst die ganze Testsuite auf jedem Branch laufen, bevor etwas nach main
+# kommt. build.yml und release.yml pruefen zwar selbst noch einmal - aber erst,
+# wenn der Stand schon auf main liegt oder gerade veroeffentlicht wird. Die
+# .NET-Tests brauchen Windows, lokal unter Linux oder macOS laufen sie nicht.
+#
+# Baut keinen Installer und schreibt nichts ins Repository zurueck.
+
+on:
+  push:
+    branches-ignore: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Worker tests
+        shell: pwsh
+        run: |
+          node --check cloud/worker.js
+          node cloud/worker.test.mjs
+
+      - name: Service tests
+        shell: pwsh
+        run: dotnet test src/Monkey.Tests/Monkey.Tests.csproj -c Release --nologo

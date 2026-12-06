@@ -1,3 +1,4 @@
+using System.Reflection;
 using Monkey.Core;
 using Monkey.Service;
 using Xunit;
@@ -374,6 +375,126 @@ public sealed class GuardEngineTests
 
         Assert.False(response.Ok);
         Assert.Contains("Unknown request", response.Message);
+    }
+
+    // ------------------------------------------------- Ohne Passwort geht nichts
+
+    // Die Grundregel des ganzen Werkzeugs - siehe AGENTS.md: Wer vor dem PC
+    // sitzt, kann sich allein weder Zeit geben noch die Uhr anhalten. Dafuer
+    // braucht es das Master-Passwort oder den gekoppelten Freund, also einen
+    // zweiten Menschen. Diese Liste ist deshalb absichtlich kurz und enthaelt
+    // nur Anfragen, die Auskunft geben oder den Sitzungszustand melden.
+    //
+    // Schlaegt einer der Tests hier fehl, weil eine neue Anfrage ohne Passwort
+    // dazugekommen ist: nicht die Liste erweitern, sondern AGENTS.md lesen.
+    private static readonly string[] AnsweredWithoutPassword =
+    [
+        RequestType.Status,
+        RequestType.Heartbeat,
+        RequestType.History,
+    ];
+
+    private static List<string> AllRequestTypes() =>
+        typeof(RequestType)
+            .GetFields(BindingFlags.Public | BindingFlags.Static)
+            .Where(f => f.IsLiteral && f.FieldType == typeof(string))
+            .Select(f => (string)f.GetRawConstantValue()!)
+            .ToList();
+
+    [Fact]
+    public void EveryRequestBeyondReporting_IsRefusedWithoutTheMasterPassword()
+    {
+        var guarded = AllRequestTypes().Except(AnsweredWithoutPassword).ToList();
+        Assert.Contains(RequestType.AddTime, guarded);
+
+        foreach (var type in guarded)
+        {
+            var engine = TestEnv.Engine(s => s.BalanceSeconds = 300);
+
+            // Alles mitgeben, was eine Anfrage brauchen koennte - nur kein Passwort.
+            var response = engine.Handle(type, password: null, r =>
+            {
+                r.SessionId = 7;
+                r.Minutes = 30;
+                r.NewPassword = "a-new-password-long-enough";
+                r.Config = new GuardConfig { DailyGrantMinutes = 600, CapMinutes = 6000 };
+            });
+
+            Assert.False(response.Ok, $"'{type}' was answered without the master password.");
+            Assert.Equal(300, engine.Status().BalanceSeconds, 1);
+            Assert.Equal(30, engine.Status().DailyGrantMinutes);
+        }
+    }
+
+    [Fact]
+    public void RequestsWithoutPassword_NeitherAddTime_NorStopTheClock()
+    {
+        foreach (var type in AnsweredWithoutPassword)
+        {
+            var engine = TestEnv.Engine(s => s.BalanceSeconds = 300, TestEnv.User());
+
+            // Dieselben Felder wie oben: nichts davon darf ohne Passwort wirken.
+            var response = engine.Handle(type, password: null, r =>
+            {
+                r.SessionId = 7;
+                r.Minutes = 30;
+                r.Config = new GuardConfig { DailyGrantMinutes = 600, CapMinutes = 6000 };
+            });
+            Assert.True(response.Ok);
+
+            Thread.Sleep(150);
+            engine.Tick(Tick);
+
+            // Die Uhr laeuft weiter, und mehr als vorher ist es nicht geworden.
+            var status = engine.Status(7);
+            Assert.True(status.Counting, $"'{type}' stopped the clock without the master password.");
+            Assert.InRange(status.BalanceSeconds, 290, 299.99);
+            Assert.Equal(30, status.DailyGrantMinutes);
+        }
+    }
+
+    [Fact]
+    public void FreeDay_IsGone_TheRequestIsUnknown()
+    {
+        // Die freien Tage ohne Passwort (1.5.0 bis 1.8.0) wurden entfernt. Ein
+        // Agent alter Fassung, der sie noch anfragt, bekommt eine Absage - und
+        // die Uhr laeuft weiter.
+        var engine = TestEnv.Engine(s => s.BalanceSeconds = 300, TestEnv.User());
+
+        var response = engine.Handle("freeday", mutate: r => r.SessionId = 7);
+
+        Assert.False(response.Ok);
+        Assert.Contains("Unknown request", response.Message);
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+        Assert.InRange(engine.Status(7).BalanceSeconds, 290, 299.99);
+    }
+
+    [Fact]
+    public void StateWithAFreeDayTakenToday_CountsAgainAfterTheUpdate()
+    {
+        // So sieht die Zustandsdatei aus, die 1.8.0 hinterlaesst, wenn heute
+        // ein freier Tag genommen wurde. Die Felder kennt niemand mehr - sie
+        // duerfen weder das Laden verhindern noch die Uhr weiter anhalten.
+        var today = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd");
+        var json = TestEnv.NewState(s => s.BalanceSeconds = 300).ToJson();
+        json = json.Insert(json.IndexOf('{') + 1,
+            $"\n  \"FreeDayDates\": [\"{today}\"],\n  \"FreeDayDate\": \"{today}\",");
+        json = json.Replace("\"Config\": {", "\"Config\": {\n    \"WeeklyFreeDay\": true,");
+        Assert.Contains("WeeklyFreeDay", json);
+
+        TestEnv.FreshDataDir();
+        File.WriteAllText(Paths.StateFile, json);
+        var engine = new GuardEngine(() => [TestEnv.User()]);
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+
+        var status = engine.Status(7);
+        Assert.True(status.PasswordConfigured);
+        Assert.True(status.Counting);
+        Assert.InRange(status.BalanceSeconds, 290, 299.99);
     }
 
     // -------------------------------------------------------- Einstellungen

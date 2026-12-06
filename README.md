@@ -45,6 +45,12 @@ lose time, you only move it.
 The second idea is **not doing this alone**. Give the master password to someone
 you trust. Then "just five more minutes" isn't an argument with yourself at 1am.
 
+That only holds if there is no side door. So there is one rule nothing in Monkey
+is allowed to break: **whoever sits at the PC can't give themselves time or stop
+the clock on their own** — it takes the master password or the friend on
+Telegram, which means it takes another person. No free days, no pause, no "just
+today".
+
 ---
 
 ## What it actually does
@@ -224,6 +230,11 @@ Needs the .NET 8 SDK (plus Node.js for the Telegram relay tests). The installer
 in `dist/` is rebuilt automatically on every change, and pushing a tag like
 `v1.1` publishes it as a release (GitHub Actions) - both only after the same
 tests have passed.
+
+Changing the code, with or without an AI assistant? Read
+[AGENTS.md](AGENTS.md) first. It names the changes this project doesn't take —
+anything that hands out time or stops the clock without a second person — and
+the tests enforce it.
 
 ---
 

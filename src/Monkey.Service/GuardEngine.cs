@@ -51,6 +51,14 @@ internal sealed class GuardEngine
     /// </summary>
     private readonly Func<List<Native.SessionInfo>> _sessions;
 
+    /// <summary>
+    /// Was Windows dem Dienst selbst ueber die Anzeige an der Konsole meldet:
+    /// aus, nicht aus - oder null, solange er es nicht weiss. Und welche
+    /// Sitzung gerade an dieser Konsole haengt.
+    /// </summary>
+    private readonly Func<bool?> _consoleDisplayOff;
+    private readonly Func<int> _consoleSession;
+
     private readonly Dictionary<int, AgentReport> _agents = new();
 
     /// <summary>Angerechnete Zeit je Sitzung, seit diese sich angemeldet hat.</summary>
@@ -109,9 +117,14 @@ internal sealed class GuardEngine
 
     private readonly record struct AgentReport(DateTimeOffset LastSeen, bool ScreensaverRunning, bool DisplayOff);
 
-    public GuardEngine(Func<List<Native.SessionInfo>>? sessions = null)
+    public GuardEngine(
+        Func<List<Native.SessionInfo>>? sessions = null,
+        Func<bool?>? consoleDisplayOff = null,
+        Func<int>? consoleSession = null)
     {
         _sessions = sessions ?? Native.EnumerateSessions;
+        _consoleDisplayOff = consoleDisplayOff ?? (() => DisplayWatch.ConsoleDisplayOff);
+        _consoleSession = consoleSession ?? Native.ActiveConsoleSession;
         _state = _store.Load();
         _clock = new TrustedClock(_state.TrustedNow == default ? null : _state.TrustedNow, _state.ClockTamperEvents);
         _lastSave = _clock.Now;
@@ -366,6 +379,11 @@ internal sealed class GuardEngine
     {
         var result = new List<int>();
 
+        // Einmal je Durchlauf fragen. Die Konsolensitzung nur, wenn es auf sie
+        // ankommt.
+        var displayOff = _consoleDisplayOff();
+        var consoleSession = displayOff == true ? _consoleSession() : -1;
+
         foreach (var session in sessions)
         {
             if (session.State != Native.WtsConnectState.Active) continue;
@@ -379,15 +397,35 @@ internal sealed class GuardEngine
             if (session.Locked && _state.Config.PauseOnLock) continue;
 
             if (_state.Config.PauseOnScreensaver
-                && _agents.TryGetValue(session.SessionId, out var report)
-                && _clock.Now - report.LastSeen < AgentTimeout
-                && (report.ScreensaverRunning || report.DisplayOff))
+                && ScreenIsIdle(session.SessionId, displayOff, consoleSession))
                 continue;
 
             result.Add(session.SessionId);
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Schaut in dieser Sitzung gerade niemand auf den Bildschirm?
+    ///
+    /// Ob die Anzeige aus ist, weiss der Dienst von Windows selbst - das gilt
+    /// fuer die Sitzung an der Konsole, und es gilt auch ohne laufendes
+    /// Anzeigeprogramm. Wer per Remotedesktop arbeitet, sieht ein Bild, obwohl
+    /// der Monitor am Rechner dunkel ist; seine Sitzung zaehlt deshalb weiter.
+    ///
+    /// Einen Bildschirmschoner sieht nur das Anzeigeprogramm in der Sitzung.
+    /// Seine Meldung "Anzeige aus" zaehlt nur noch als Rueckfall, solange
+    /// Windows dem Dienst nichts gemeldet hat.
+    /// </summary>
+    private bool ScreenIsIdle(int sessionId, bool? displayOff, int consoleSession)
+    {
+        if (displayOff == true && sessionId == consoleSession) return true;
+
+        if (!_agents.TryGetValue(sessionId, out var report) || _clock.Now - report.LastSeen >= AgentTimeout)
+            return false;
+
+        return report.ScreensaverRunning || (report.DisplayOff && displayOff is null);
     }
 
     private void Enforce(List<int> sessions, bool freshLogin)

@@ -23,8 +23,12 @@ else
     // existiert nur im Debug-Build; das ausgelieferte Programm hat ihn nicht.
     Paths.UseTestLocation(ArgumentValue("--data-dir"), ArgumentValue("--pipe"));
     RunMode.DryRunLogoff = args.Any(a => string.Equals(a, "--dry-run", StringComparison.OrdinalIgnoreCase));
+    RunMode.TrustAnyPipeCaller = true;
 }
 #endif
+
+// Ab jetzt meldet Windows dem Dienst selbst, ob die Anzeige aus ist.
+DisplayWatch.Start();
 
 var builder = Host.CreateApplicationBuilder(args);
 

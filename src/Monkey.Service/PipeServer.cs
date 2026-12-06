@@ -16,6 +16,11 @@ internal sealed class PipeServer(GuardEngine engine, TelegramSync telegram) : Ba
 {
     private const int Instances = 6;
 
+    /// <summary>Der abgedichtete Programmordner - dort liegt auch der Agent.</summary>
+    private static readonly string? ProgramDir = Path.GetDirectoryName(Environment.ProcessPath);
+
+    private static int _unvouchedLogged;
+
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
         Task.WhenAll(Enumerable.Range(0, Instances).Select(_ => AcceptLoop(stoppingToken)));
 
@@ -54,6 +59,8 @@ internal sealed class PipeServer(GuardEngine engine, TelegramSync telegram) : Ba
         try
         {
             var request = Request.FromJson(line);
+            if (request is not null)
+                Vouch(request, PipeCaller.From(pipe), ProgramDir, RunMode.TrustAnyPipeCaller);
 
             // Telegram-Anfragen reden mit dem Worker im Netz und laufen deshalb
             // nicht durch das Engine-Lock - die Passwortpruefung holen sie sich
@@ -77,6 +84,34 @@ internal sealed class PipeServer(GuardEngine engine, TelegramSync telegram) : Ba
 
         await writer.WriteLineAsync(response.ToJson().ReplaceLineEndings(" "));
         pipe.WaitForPipeDrain();
+    }
+
+    /// <summary>
+    /// Ersetzt in der Anfrage, was der Aufrufer ueber sich selbst behauptet,
+    /// durch das, was Windows ueber ihn weiss.
+    ///
+    /// Die Sitzung kommt aus der Verbindung. Und dass ein Bildschirmschoner
+    /// laeuft oder die Anzeige aus ist - beides haelt die Uhr an -, nimmt der
+    /// Dienst nur dem installierten Anzeigeprogramm ab. Von jedem anderen
+    /// Programm waere es eine unbelegte Behauptung, mit der sich die Uhr ohne
+    /// Passwort anhalten liesse.
+    /// </summary>
+    internal static void Vouch(Request request, PipeCaller caller, string? programDir, bool trustAnyCaller)
+    {
+        if (caller.SessionId is { } session) request.SessionId = session;
+
+        var vouched = trustAnyCaller || (caller.SessionId is not null && caller.IsInstalledAgent(programDir));
+        if (vouched) return;
+
+        if ((request.ScreensaverRunning || request.DisplayOff) &&
+            Interlocked.Exchange(ref _unvouchedLogged, 1) == 0)
+        {
+            Log.Write("A program other than the installed display reported a screensaver or a dark screen " +
+                      $"({caller.ImagePath ?? "unknown"}) - ignored. Logged once per service run.");
+        }
+
+        request.ScreensaverRunning = false;
+        request.DisplayOff = false;
     }
 
     private static NamedPipeServerStream CreatePipe()

@@ -114,6 +114,82 @@ public sealed class GuardEngineTests
         Assert.Equal(300, engine.Status().BalanceSeconds, 3);
     }
 
+    // Ob die Anzeige aus ist, weiss der Dienst von Windows selbst. Was das
+    // Anzeigeprogramm dazu meldet, zaehlt dann nicht mehr.
+
+    [Fact]
+    public void Tick_DisplayOffSeenByTheService_PausesWithoutAnyAgent()
+    {
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: true, consoleSession: 7,
+            s => s.BalanceSeconds = 300, TestEnv.User());
+
+        Thread.Sleep(100);
+        engine.Tick(Tick);
+
+        Assert.False(engine.Status(7).Counting);
+        Assert.Equal(300, engine.Status().BalanceSeconds, 3);
+    }
+
+    [Fact]
+    public void Tick_DisplayOn_AClaimThatItIsOffChangesNothing()
+    {
+        // Windows sagt: die Anzeige ist an. Dann haelt keine Meldung aus der
+        // Sitzung die Uhr an - egal, wer sie schickt.
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: false, consoleSession: 7,
+            s => s.BalanceSeconds = 300, TestEnv.User());
+        engine.Handle(RequestType.Heartbeat, mutate: r => { r.SessionId = 7; r.DisplayOff = true; });
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+
+        Assert.True(engine.Status(7).Counting);
+        Assert.InRange(engine.Status(7).BalanceSeconds, 290, 299.99);
+    }
+
+    [Fact]
+    public void Tick_DisplayOffAtTheConsole_DoesNotPauseARemoteSession()
+    {
+        // Der Monitor am Rechner ist dunkel, aber gearbeitet wird per
+        // Remotedesktop in Sitzung 7 - an der Konsole haengt Sitzung 1.
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: true, consoleSession: 1,
+            s => s.BalanceSeconds = 300, TestEnv.User());
+        engine.Handle(RequestType.Heartbeat, mutate: r => { r.SessionId = 7; r.DisplayOff = true; });
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+
+        Assert.True(engine.Status(7).Counting);
+        Assert.InRange(engine.Status(7).BalanceSeconds, 290, 299.99);
+    }
+
+    [Fact]
+    public void Tick_DisplayOn_ScreensaverFromTheAgent_StillPauses()
+    {
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: false, consoleSession: 7,
+            s => s.BalanceSeconds = 300, TestEnv.User());
+        engine.Handle(RequestType.Heartbeat, mutate: r => { r.SessionId = 7; r.ScreensaverRunning = true; });
+
+        Thread.Sleep(100);
+        engine.Tick(Tick);
+
+        Assert.Equal(300, engine.Status().BalanceSeconds, 3);
+    }
+
+    [Fact]
+    public void Tick_DisplayOff_ButPauseSwitchedOff_Consumes()
+    {
+        var engine = TestEnv.EngineSeeingDisplay(displayOff: true, consoleSession: 7, s =>
+        {
+            s.BalanceSeconds = 300;
+            s.Config.PauseOnScreensaver = false;
+        }, TestEnv.User());
+
+        Thread.Sleep(150);
+        engine.Tick(Tick);
+
+        Assert.InRange(engine.Status(7).BalanceSeconds, 290, 299.99);
+    }
+
     [Fact]
     public void Tick_PauseCleared_ConsumesAgain()
     {
@@ -486,7 +562,7 @@ public sealed class GuardEngineTests
 
         TestEnv.FreshDataDir();
         File.WriteAllText(Paths.StateFile, json);
-        var engine = new GuardEngine(() => [TestEnv.User()]);
+        var engine = TestEnv.NewEngine(TestEnv.User());
 
         Thread.Sleep(150);
         engine.Tick(Tick);

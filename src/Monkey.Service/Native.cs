@@ -71,6 +71,20 @@ internal static class Native
     public static ulong GetUnbiasedInterruptTime() =>
         QueryUnbiasedInterruptTime(out var value) ? value : (ulong)Environment.TickCount64 * 10_000UL;
 
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+
+    /// <summary>
+    /// Die Sitzung, die gerade an Bildschirm und Tastatur des Rechners haengt -
+    /// oder -1, wenn dort keine ist. Wer per Remotedesktop arbeitet, sitzt in
+    /// einer anderen Sitzung.
+    /// </summary>
+    public static int ActiveConsoleSession()
+    {
+        var id = WTSGetActiveConsoleSessionId();
+        return id == 0xFFFFFFFF ? -1 : (int)id;
+    }
+
     /// <summary>
     /// UserName ist leer, solange in der Sitzung niemand angemeldet ist - so
     /// sieht der Anmeldebildschirm aus, den Windows nach dem Abmelden stehen

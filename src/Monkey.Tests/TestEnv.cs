@@ -102,6 +102,13 @@ internal static class TestEnv
         return engine.Handle(request);
     }
 
+    /// <summary>Erst speichern lassen, dann lesen - die Engine speichert sonst nur alle paar Sekunden.</summary>
+    public static GuardState PersistedOrFlushed(GuardEngine engine)
+    {
+        engine.Flush();
+        return PersistedState();
+    }
+
     /// <summary>Zuletzt gespeicherter Zustand, so wie ihn der naechste Dienststart laese.</summary>
     public static GuardState PersistedState() =>
         GuardState.FromJson(File.ReadAllText(Paths.StateFile))!;

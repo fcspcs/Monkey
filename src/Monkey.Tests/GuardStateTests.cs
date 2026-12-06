@@ -40,6 +40,9 @@ public sealed class GuardStateTests
             BalanceSeconds = 1234.5,
             EarnedSeconds = 600,
             LastAccrualDate = new DateOnly(2026, 8, 16),
+            LastAccrualStart = new DateTimeOffset(2026, 8, 16, 0, 0, 0, TimeSpan.FromHours(2)),
+            BananaDate = new DateOnly(2026, 8, 16),
+            BananaSeconds = 4321.5,
             TrustedNow = new DateTimeOffset(2026, 8, 16, 12, 0, 0, TimeSpan.FromHours(2)),
             ClockTamperEvents = 3,
             EmptyGraceRuns = 2,
@@ -63,6 +66,9 @@ public sealed class GuardStateTests
         Assert.Equal(state.BalanceSeconds, restored.BalanceSeconds);
         Assert.Equal(state.EarnedSeconds, restored.EarnedSeconds);
         Assert.Equal(state.LastAccrualDate, restored.LastAccrualDate);
+        Assert.Equal(state.LastAccrualStart, restored.LastAccrualStart);
+        Assert.Equal(state.BananaDate, restored.BananaDate);
+        Assert.Equal(state.BananaSeconds, restored.BananaSeconds);
         Assert.Equal(state.TrustedNow, restored.TrustedNow);
         Assert.Equal(state.ClockTamperEvents, restored.ClockTamperEvents);
         Assert.Equal(state.EmptyGraceRuns, restored.EmptyGraceRuns);

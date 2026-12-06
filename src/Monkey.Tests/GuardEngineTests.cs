@@ -37,6 +37,73 @@ public sealed class GuardEngineTests
         Assert.Equal(3600, engine.Status().BalanceSeconds, 1);
     }
 
+    // Ein neues Datum allein bringt keine Gutschrift - es muss auch ein Tag
+    // vergangen sein. Sonst holte man sich die von morgen, indem man die
+    // Zeitzone verstellt.
+
+    [Fact]
+    public void Tick_NewDateButNoDayPassed_WaitsWithTheAllowance()
+    {
+        // Der Kalender zeigt den naechsten Tag, aber der zuletzt gutgeschriebene
+        // hat erst vor fuenf Stunden begonnen.
+        var yesterday = DateOnly.FromDateTime(DateTime.Now).AddDays(-1);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = yesterday;
+            s.LastAccrualStart = DateTimeOffset.Now.AddHours(-5);
+            s.BalanceSeconds = 100;
+        });
+
+        engine.Tick(Tick);
+        engine.Tick(Tick);
+
+        Assert.Equal(100, engine.Status().BalanceSeconds, 1);
+        Assert.Equal(yesterday, TestEnv.PersistedOrFlushed(engine).LastAccrualDate);
+    }
+
+    [Fact]
+    public void Tick_NewDateAndADayPassed_CreditsAndStartsAtMidnightAgain()
+    {
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = today.AddDays(-1);
+            s.LastAccrualStart = DateTimeOffset.Now.AddHours(-23.5);
+            s.BalanceSeconds = 100;
+        });
+
+        engine.Tick(Tick);
+
+        Assert.Equal(100 + 30 * 60, engine.Status().BalanceSeconds, 1);
+
+        var state = TestEnv.PersistedOrFlushed(engine);
+        Assert.Equal(today, state.LastAccrualDate);
+        Assert.Equal(DateTime.Today, state.LastAccrualStart!.Value.LocalDateTime);
+    }
+
+    [Fact]
+    public void Tick_CalendarAheadOfTheClock_CreditsOnlyTheDaysThatPassed()
+    {
+        // Drei Kalendertage zurueck, aber erst gut zwei Tage vergangen: zwei
+        // Gutschriften jetzt, die dritte, wenn ihre Zeit gekommen ist.
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var start = DateTimeOffset.Now.AddHours(-49);
+        var engine = TestEnv.Engine(s =>
+        {
+            s.LastAccrualDate = today.AddDays(-3);
+            s.LastAccrualStart = start;
+            s.BalanceSeconds = 0;
+        });
+
+        engine.Tick(Tick);
+
+        Assert.Equal(2 * 30 * 60, engine.Status().BalanceSeconds, 1);
+
+        var state = TestEnv.PersistedOrFlushed(engine);
+        Assert.Equal(today.AddDays(-1), state.LastAccrualDate);
+        Assert.Equal(start.AddDays(2), state.LastAccrualStart);
+    }
+
     [Fact]
     public void Tick_SameDay_GrantsNothingTwice()
     {

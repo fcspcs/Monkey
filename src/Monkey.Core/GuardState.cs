@@ -143,6 +143,14 @@ public sealed class GuardState
     public DateOnly? LastAccrualDate { get; set; }
 
     /// <summary>
+    /// Der Zeitpunkt, an dem dieser Tag begann. Die naechste Gutschrift gibt es
+    /// erst, wenn seitdem wirklich ein Tag vergangen ist - ein neues Datum
+    /// allein genuegt nicht, das liefert schon eine umgestellte Zeitzone. Fehlt
+    /// in Zustandsdateien von vor 1.9; dann gilt Mitternacht jenes Tages.
+    /// </summary>
+    public DateTimeOffset? LastAccrualStart { get; set; }
+
+    /// <summary>
     /// Vom Dienst gefuehrte Uhr. Sie laeuft ueber die Zeit seit Systemstart und ist
     /// damit unabhaengig davon, ob jemand an der Systemzeit dreht.
     /// </summary>

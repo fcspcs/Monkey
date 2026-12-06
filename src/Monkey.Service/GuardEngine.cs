@@ -213,20 +213,46 @@ internal sealed class GuardEngine
     /// </summary>
     private void Accrue()
     {
-        var today = DateOnly.FromDateTime(_clock.Now.LocalDateTime);
+        var now = _clock.Now;
+        var today = DateOnly.FromDateTime(now.LocalDateTime);
 
         if (_state.LastAccrualDate is not { } last)
         {
             _state.LastAccrualDate = today;
+            _state.LastAccrualStart = StartOfDay(today);
             Grant(today);
             Log.Write($"First top-up. Balance {Format(_state.BalanceSeconds)}.");
             return;
         }
 
-        if (last >= today) return;
+        if (last >= today)
+        {
+            _accrualWaiting = false;
+            return;
+        }
 
-        var days = 0;
-        while (last < today && days < 400)
+        // Ein neues Datum allein genuegt nicht: das zeigt der Kalender auch,
+        // wenn jemand die Zeitzone ein paar Stunden nach Osten schiebt - und
+        // dafuer braucht Windows keine Administratorrechte. Gutgeschrieben wird
+        // deshalb hoechstens ein Tag je wirklich vergangenem Tag, gemessen an
+        // der gefuehrten Uhr seit Beginn des zuletzt gutgeschriebenen Tages.
+        var start = _state.LastAccrualStart ?? StartOfDay(last);
+        var passed = (int)Math.Floor(Math.Min(MaxCatchUpDays, (now - start + DayTolerance) / TimeSpan.FromDays(1)));
+        var behind = Math.Min(today.DayNumber - last.DayNumber, MaxCatchUpDays);
+        var days = Math.Clamp(passed, 0, behind);
+
+        if (days == 0)
+        {
+            if (!_accrualWaiting)
+                Log.Write("The calendar shows a new day, but less than a day has passed since the last " +
+                          "allowance - the next one waits until it has.");
+            _accrualWaiting = true;
+            return;
+        }
+
+        _accrualWaiting = false;
+
+        for (var i = 0; i < days; i++)
         {
             last = last.AddDays(1);
 
@@ -234,12 +260,43 @@ internal sealed class GuardEngine
             // sonst saehe die Statistik nach einem langen Aus eine einzige
             // Riesengutschrift am Rueckkehrtag.
             Grant(last);
-            days++;
         }
 
-        _state.LastAccrualDate = today;
+        if (days == behind)
+        {
+            // Aufgeholt: ab hier zaehlt wieder Mitternacht der jetzigen Zeitzone.
+            _state.LastAccrualDate = today;
+            _state.LastAccrualStart = StartOfDay(today);
+        }
+        else
+        {
+            // Der Kalender ist weiter als die Uhr. Der Rest folgt, sobald die
+            // Zeit dafuer vergangen ist.
+            _state.LastAccrualDate = last;
+            _state.LastAccrualStart = start + TimeSpan.FromDays(days);
+        }
+
         Log.Write($"New day: {days} day(s) credited, balance {Format(_state.BalanceSeconds)}.");
         KickTelegram();
+    }
+
+    /// <summary>Mehr Tage als das holt eine einzelne Gutschrift nie nach.</summary>
+    private const int MaxCatchUpDays = 400;
+
+    /// <summary>
+    /// Ein Kalendertag ist nicht immer 24 Stunden lang: bei der Umstellung auf
+    /// Sommerzeit fehlt eine. So viel Spiel bekommt die Regel.
+    /// </summary>
+    private static readonly TimeSpan DayTolerance = TimeSpan.FromHours(1);
+
+    /// <summary>Damit der Hinweis im Log einmal steht und nicht alle fuenf Sekunden.</summary>
+    private bool _accrualWaiting;
+
+    /// <summary>Mitternacht zu Beginn des Tages, in der jetzigen Zeitzone.</summary>
+    private static DateTimeOffset StartOfDay(DateOnly date)
+    {
+        var midnight = date.ToDateTime(TimeOnly.MinValue);
+        return new DateTimeOffset(midnight, TimeZoneInfo.Local.GetUtcOffset(midnight));
     }
 
     private void Grant(DateOnly date)

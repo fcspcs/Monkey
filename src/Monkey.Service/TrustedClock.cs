@@ -15,31 +15,54 @@ internal sealed class TrustedClock
 {
     private const double ToleranceSeconds = 120;
 
+    // Die drei Zeitquellen. Im Betrieb immer die des Systems; Tests haengen
+    // eigene ein, weil sich ein Uhrensprung sonst nicht nachstellen laesst.
+    private readonly Func<DateTimeOffset> _wall;
+    private readonly Func<long> _tickMs;
+    private readonly Func<ulong> _unbiased;
+
     private long _lastTick;
     private ulong _lastUnbiased;
+
+    /// <summary>
+    /// Die Systemuhr weicht gerade von der gefuehrten ab. Gezaehlt wird der
+    /// Sprung, nicht jeder Tick danach: sonst stuende nach einer einzigen
+    /// verstellten Uhr binnen einer Stunde eine dreistellige Zahl im Steuerpult.
+    /// </summary>
+    private bool _diverged;
 
     public DateTimeOffset Now { get; private set; }
     public int TamperEvents { get; private set; }
 
-    public TrustedClock(DateTimeOffset? persisted, int priorTamperEvents)
+    public TrustedClock(
+        DateTimeOffset? persisted,
+        int priorTamperEvents,
+        Func<DateTimeOffset>? wall = null,
+        Func<long>? tickMs = null,
+        Func<ulong>? unbiased = null)
     {
+        _wall = wall ?? (() => DateTimeOffset.Now);
+        _tickMs = tickMs ?? (() => Environment.TickCount64);
+        _unbiased = unbiased ?? Native.GetUnbiasedInterruptTime;
+
         TamperEvents = priorTamperEvents;
 
-        var wall = DateTimeOffset.Now;
-        if (persisted is { } previous && wall < previous)
+        var now = _wall();
+        if (persisted is { } previous && now < previous)
         {
             // Zwischen zwei Dienststarts ist die Uhr zurueckgestellt worden.
             // Der alte Stand gewinnt, sonst waere ein Rueckwaertssprung gratis.
             Now = previous;
             TamperEvents++;
+            _diverged = true;
         }
         else
         {
-            Now = wall;
+            Now = now;
         }
 
-        _lastTick = Environment.TickCount64;
-        _lastUnbiased = Native.GetUnbiasedInterruptTime();
+        _lastTick = _tickMs();
+        _lastUnbiased = _unbiased();
     }
 
     /// <summary>
@@ -51,11 +74,11 @@ internal sealed class TrustedClock
     /// </returns>
     public (TimeSpan Elapsed, TimeSpan Awake) Advance(TimeSpan awakeCap)
     {
-        var tick = Environment.TickCount64;
+        var tick = _tickMs();
         var elapsed = TimeSpan.FromMilliseconds(Math.Max(0, tick - _lastTick));
         _lastTick = tick;
 
-        var unbiased = Native.GetUnbiasedInterruptTime();
+        var unbiased = _unbiased();
         var awakeTicks = unbiased > _lastUnbiased ? (long)(unbiased - _lastUnbiased) : 0L;
         _lastUnbiased = unbiased;
 
@@ -63,15 +86,19 @@ internal sealed class TrustedClock
         if (awake > awakeCap) awake = awakeCap;
 
         var expected = Now + elapsed;
-        var wall = DateTimeOffset.Now;
+        var wall = _wall();
 
         if (Math.Abs((wall - expected).TotalSeconds) > ToleranceSeconds)
         {
-            TamperEvents++;
+            // Die gefuehrte Uhr laeuft aus dem Tickzaehler weiter, bis die
+            // Systemuhr wieder zu ihr passt.
+            if (!_diverged) TamperEvents++;
+            _diverged = true;
             Now = expected;
         }
         else
         {
+            _diverged = false;
             Now = wall;
         }
 
